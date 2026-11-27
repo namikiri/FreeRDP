@@ -1151,6 +1151,7 @@ static int x11_shadow_error_handler_for_capture(Display* display, XErrorEvent* e
 }
 
 WINPR_ATTR_NODISCARD
+/* Caller holds surface->lock, followed by the X11 display lock. */
 static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XImage** ppimage,
                                               RECTANGLE_16* invalidRect)
 {
@@ -1175,17 +1176,14 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 		XCopyArea(subsystem->display, subsystem->root_window, subsystem->fb_pixmap,
 		          subsystem->xshm_gc, 0, 0, subsystem->width, subsystem->height, 0, 0);
 
-		EnterCriticalSection(&surface->lock);
 		status = shadow_capture_compare_with_format(
 		    surface->data, surface->format, surface->scanline, surface->width, surface->height,
 		    (BYTE*)&(image->data[surface->width * 4ull]), subsystem->format,
 		    WINPR_ASSERTING_INT_CAST(UINT32, image->bytes_per_line), invalidRect);
-		LeaveCriticalSection(&surface->lock);
 	}
 	else
 #endif
 	{
-		EnterCriticalSection(&surface->lock);
 		XImage* image = XGetImage(subsystem->display, subsystem->root_window, surface->x,
 		                          surface->y, surface->width, surface->height, AllPlanes, ZPixmap);
 
@@ -1197,7 +1195,6 @@ static int x11_shadow_screen_grab_disp_locked(x11ShadowSubsystem* subsystem, XIm
 			    WINPR_ASSERTING_INT_CAST(UINT32, image->bytes_per_line), invalidRect);
 		}
 		*ppimage = image;
-		LeaveCriticalSection(&surface->lock);
 	}
 
 	return status;
@@ -1280,6 +1277,7 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 	RECTANGLE_16 invalidRect = WINPR_C_ARRAY_INIT;
 	int status = -1;
 	{
+		EnterCriticalSection(&surface->lock);
 		XLockDisplay(subsystem->display);
 		/*
 		 * Ignore BadMatch error during image capture. The screen size may be
@@ -1293,6 +1291,7 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		XSync(subsystem->display, False);
 		XSetErrorHandler(previous_handler);
 		XUnlockDisplay(subsystem->display);
+		LeaveCriticalSection(&surface->lock);
 	}
 	if (status < 0)
 		goto fail_capture;
@@ -1403,16 +1402,19 @@ static DWORD WINAPI x11_shadow_subsystem_thread(LPVOID arg)
 
 		if (WaitForSingleObject(subsystem->common.event, 0) == WAIT_OBJECT_0)
 		{
-			int rc = 0;
+			BOOL haveEvent = FALSE;
 			XLockDisplay(subsystem->display);
 
 			if (XEventsQueued(subsystem->display, QueuedAlready))
 			{
 				XNextEvent(subsystem->display, &xevent);
-				rc = x11_shadow_handle_xevent(subsystem, &xevent);
+				haveEvent = TRUE;
 			}
 
 			XUnlockDisplay(subsystem->display);
+			/* Dispatch outside the display lock. Cursor notifications acquire
+			 * surface->lock, while input takes surface->lock before the display. */
+			const int rc = haveEvent ? x11_shadow_handle_xevent(subsystem, &xevent) : 0;
 			if (rc < 0)
 				break;
 		}
