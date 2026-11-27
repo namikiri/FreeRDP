@@ -54,6 +54,8 @@ static void dump_security_settings(const rdpSettings* settings)
 
 int main(int argc, char** argv)
 {
+	setvbuf(stdout, nullptr, _IOLBF, 0);
+	setvbuf(stderr, nullptr, _IOLBF, 0);
 	int status = 0;
 	DWORD dwExitCode = 0;
 	COMMAND_LINE_ARGUMENT_A shadow_args[] = {
@@ -139,6 +141,8 @@ int main(int argc, char** argv)
 		  "Allow GFX AVC420 codec" },
 		{ "gfx-avc444", COMMAND_LINE_VALUE_BOOL, nullptr, BoolValueTrue, nullptr, -1, nullptr,
 		  "Allow GFX AVC444 codec" },
+		{ "h264-fps", COMMAND_LINE_VALUE_REQUIRED, "1-60", nullptr, nullptr, -1, nullptr,
+		  "Maximum capture/encoding frame rate" },
 		{ "codec", COMMAND_LINE_VALUE_REQUIRED, "<codec>:<key>:<value>[,<codec>:<key>:<value>...]",
 		  nullptr, nullptr, -1, nullptr,
 		  "Encoder settings, bit rates in kbit/s: h264:rate-control:vbr|cqp, h264:bitrate, "

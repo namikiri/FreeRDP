@@ -597,8 +597,8 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 	if (status < 0)
 		return -1;
 
-	encoder->fps = 16;
-	encoder->maxFps = 32;
+	encoder->fps = encoder->server->h264FrameRate;
+	encoder->maxFps = encoder->server->h264FrameRate;
 	encoder->frameId = 0;
 	encoder->lastAckframeId = 0;
 	encoder->lastAckTick = GetTickCount64();
@@ -724,8 +724,8 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 
 	encoder->client = client;
 	encoder->server = server;
-	encoder->fps = 16;
-	encoder->maxFps = 32;
+	encoder->fps = encoder->server->h264FrameRate;
+	encoder->maxFps = encoder->server->h264FrameRate;
 	encoder->lastAckTick = GetTickCount64();
 	{
 		/* like xrdp's XRDP_GFX_FRAMES_IN_FLIGHT; 0 turns the limit off */

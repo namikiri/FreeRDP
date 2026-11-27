@@ -684,6 +684,11 @@ int shadow_server_parse_command_line(rdpShadowServer* server, int argc, char** a
 			                               arg->Value != nullptr))
 				return fail_at(arg, COMMAND_LINE_ERROR);
 		}
+		CommandLineSwitchCase(arg, "h264-fps")
+		{
+			if (!shadow_server_parse_u32(arg->Value, 1, 60, &server->h264FrameRate))
+				return fail_at(arg, COMMAND_LINE_ERROR);
+		}
 		CommandLineSwitchCase(arg, "codec")
 		{
 			if (!shadow_server_parse_codec(server, arg->Value))
@@ -1488,7 +1493,7 @@ rdpShadowServer* shadow_server_new(void)
 	server->mayView = TRUE;
 	server->mayInteract = TRUE;
 	server->h264RateControlMode = H264_RATECONTROL_VBR;
-	server->h264BitRate = 10000000;
+	server->h264BitRate = 6000000;
 	server->h264FrameRate = 30;
 	server->h264QP = 0;
 	server->h264HwAccel = FALSE;
