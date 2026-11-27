@@ -1002,6 +1002,27 @@ static UINT shadow_client_send_caps_confirm(RdpgfxServerContext* context, rdpSha
 	return rc;
 }
 
+static UINT64 shadow_client_gfx_caps_fingerprint(
+    const RDPGFX_CAPS_ADVERTISE_PDU* capsAdvertise)
+{
+	WINPR_ASSERT(capsAdvertise);
+	WINPR_ASSERT(capsAdvertise->capsSets || (capsAdvertise->capsSetCount == 0));
+
+	UINT64 hash = 0xcbf29ce484222325ULL;
+	const UINT64 prime = 0x100000001b3ULL;
+	hash = (hash ^ capsAdvertise->capsSetCount) * prime;
+
+	for (UINT16 index = 0; index < capsAdvertise->capsSetCount; index++)
+	{
+		const RDPGFX_CAPSET* caps = &capsAdvertise->capsSets[index];
+		hash = (hash ^ caps->version) * prime;
+		hash = (hash ^ caps->length) * prime;
+		hash = (hash ^ caps->flags) * prime;
+	}
+
+	return hash;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_caps_test_version(RdpgfxServerContext* context, rdpShadowClient* client,
                                             BOOL h264, const RDPGFX_CAPSET* capsSets,
@@ -1190,6 +1211,28 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 
 	rdpSettings* clientSettings = client->context.settings;
 	WINPR_ASSERT(clientSettings);
+
+	const UINT64 fingerprint = shadow_client_gfx_caps_fingerprint(capsAdvertise);
+	if (client->areGfxCapsReady)
+	{
+		if (client->gfxCapsAdvertiseSeen &&
+		    (client->gfxCapsAdvertiseFingerprint == fingerprint))
+		{
+			WLog_WARN(TAG,
+			          "ignoring duplicate GFX CapsAdvertise after capability negotiation "
+			          "(fingerprint=%016" PRIx64 ")",
+			          fingerprint);
+			return CHANNEL_RC_OK;
+		}
+
+		WLog_ERR(TAG,
+		         "received changed GFX CapsAdvertise after capability negotiation "
+		         "(old=%016" PRIx64 ", new=%016" PRIx64 ")",
+		         client->gfxCapsAdvertiseFingerprint, fingerprint);
+		return ERROR_INVALID_DATA;
+	}
+	client->gfxCapsAdvertiseSeen = TRUE;
+	client->gfxCapsAdvertiseFingerprint = fingerprint;
 
 	/* Request full screen update for new gfx channel */
 	if (!shadow_client_refresh_rect(&client->context, 0, nullptr))
