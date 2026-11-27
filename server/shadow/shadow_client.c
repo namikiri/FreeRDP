@@ -3346,7 +3346,8 @@ static void shadow_client_sound_thread_stop(rdpShadowClient* client)
  * UDP writeBlocked is checked independently before encoding, so a blocked link still
  * accumulates damage rather than an unbounded queue of probe frames. */
 #define SHADOW_GFX_ACK_STALL_MS 2000u
-#define SHADOW_UDP_QUALITY_DEGRADE_MS 250u
+#define SHADOW_UDP_PACING_MAX_QUEUE_MS 40u
+#define SHADOW_UDP_QUALITY_DEGRADE_MS 100u
 #define SHADOW_UDP_QUALITY_STEP_MS 1000u
 #define SHADOW_UDP_QUALITY_RECOVER_MS 10000u
 #define SHADOW_UDP_QUALITY_QP_STEP 3u
@@ -3394,10 +3395,11 @@ static void shadow_client_udp_adjust_quality(rdpShadowEncoder* encoder, UINT64 n
 }
 
 /* Keep no more than about one congestion window of encoded graphics queued in the reliable
- * UDP tunnel. The transport's hard writeBlocked threshold is two windows; waiting earlier
- * prevents dynamic CQP content from building seconds of stale video. While waiting, Shadow
- * merges damage and later sends only the newest screen state. The half-window release point
- * provides hysteresis. */
+ * UDP tunnel, but cap that window at a fixed graphics latency budget. A transient RTT spike
+ * must not allow hundreds of milliseconds of stale frames to accumulate: the 2026-11-26
+ * trace grew to 1.3 seconds after RTT briefly reached 288 ms. The transport's hard
+ * writeBlocked threshold remains a last resort. While waiting, Shadow merges damage and later
+ * sends only the newest screen state. The half-budget release point provides hysteresis. */
 WINPR_ATTR_NODISCARD
 static BOOL shadow_client_udp_must_wait(rdpShadowClient* client)
 {
@@ -3444,7 +3446,8 @@ static BOOL shadow_client_udp_must_wait(rdpShadowClient* client)
 		shadow_client_udp_adjust_quality(encoder, now, FALSE);
 		return FALSE;
 	}
-	const UINT64 windowBytes = (state.rateBytesPerSecond * state.rttMs) / 1000u;
+	const UINT32 pacingBudgetMs = MIN(state.rttMs, SHADOW_UDP_PACING_MAX_QUEUE_MS);
+	const UINT64 windowBytes = (state.rateBytesPerSecond * pacingBudgetMs) / 1000u;
 	if (windowBytes == 0)
 		return FALSE;
 	const UINT64 queueMs = (state.queuedBytes * 1000u) / state.rateBytesPerSecond;
@@ -3471,8 +3474,9 @@ static BOOL shadow_client_udp_must_wait(rdpShadowClient* client)
 			WLog_INFO(TAG,
 			          "gfx: adaptive UDP pacing resumed after %" PRIu64
 			          " ms (queue=%" PRIu64 " bytes, rate=%" PRIu64
-			          " bytes/s, rtt=%" PRIu32 " ms)",
-			          duration, state.queuedBytes, state.rateBytesPerSecond, state.rttMs);
+			          " bytes/s, rtt=%" PRIu32 " ms, budget=%" PRIu32 " ms)",
+			          duration, state.queuedBytes, state.rateBytesPerSecond, state.rttMs,
+			          pacingBudgetMs);
 		encoder->udpPacingHeld = FALSE;
 		encoder->udpPacingSince = 0;
 	}
