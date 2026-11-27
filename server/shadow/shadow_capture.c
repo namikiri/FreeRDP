@@ -23,6 +23,10 @@
 
 #include <freerdp/log.h>
 
+#if defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 #include "shadow_surface.h"
 
 #include "shadow_capture.h"
@@ -143,13 +147,55 @@ WINPR_ATTR_NODISCARD
 static BOOL pixel_equal_32_ignore_alpha(const BYTE* WINPR_RESTRICT a, UINT32 formatA,
                                         const BYTE* WINPR_RESTRICT b, UINT32 formatB, size_t count)
 {
-	const UINT32 mask = FreeRDPGetColor(formatA, 0xFF, 0xFF, 0xFF, 0x00);
+	/* The dispatcher guarantees identical RGB byte positions. Compare native
+	 * words directly, avoiding two general colour-reader calls per pixel.
+	 * Construct the mask in memory order, so the scalar path is endian-safe. */
+	static const BYTE masks[2][4] = { { 0, 0xFF, 0xFF, 0xFF }, { 0xFF, 0xFF, 0xFF, 0 } };
+	const BOOL alphaFirst = (formatA == PIXEL_FORMAT_ARGB32) ||
+	                        (formatA == PIXEL_FORMAT_XRGB32) ||
+	                        (formatA == PIXEL_FORMAT_ABGR32) ||
+	                        (formatA == PIXEL_FORMAT_XBGR32);
+	UINT32 mask32 = 0;
+	memcpy(&mask32, masks[alphaFirst ? 0 : 1], sizeof(mask32));
+	WINPR_UNUSED(formatB);
 
-	for (size_t x = 0; x < count; x++)
+#if defined(__SSE2__)
+	const __m128i mask = _mm_set1_epi32((INT32)mask32);
+	const __m128i zero = _mm_setzero_si128();
+	while (count >= 4)
 	{
-		const UINT32 colorA = FreeRDPReadColor(&a[4 * x], formatA);
-		const UINT32 colorB = FreeRDPReadColor(&b[4 * x], formatB);
-		if (((colorA ^ colorB) & mask) != 0)
+		const __m128i va = _mm_loadu_si128((const __m128i*)(const void*)a);
+		const __m128i vb = _mm_loadu_si128((const __m128i*)(const void*)b);
+		const __m128i diff = _mm_and_si128(_mm_xor_si128(va, vb), mask);
+		if (_mm_movemask_epi8(_mm_cmpeq_epi8(diff, zero)) != 0xFFFF)
+			return FALSE;
+		a += 16;
+		b += 16;
+		count -= 4;
+	}
+#endif
+
+	const UINT64 mask64 = ((UINT64)mask32 << 32) | mask32;
+	while (count >= 2)
+	{
+		UINT64 va = 0;
+		UINT64 vb = 0;
+		/* memcpy permits unaligned input without violating strict aliasing. */
+		memcpy(&va, a, sizeof(va));
+		memcpy(&vb, b, sizeof(vb));
+		if (((va ^ vb) & mask64) != 0)
+			return FALSE;
+		a += 8;
+		b += 8;
+		count -= 2;
+	}
+	if (count != 0)
+	{
+		UINT32 va = 0;
+		UINT32 vb = 0;
+		memcpy(&va, a, sizeof(va));
+		memcpy(&vb, b, sizeof(vb));
+		if (((va ^ vb) & mask32) != 0)
 			return FALSE;
 	}
 	return TRUE;
