@@ -537,6 +537,16 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 	if (!sys->codecEncoderContext)
 		goto EXCEPTION;
 
+	const BOOL nvenc = strstr(sys->codecEncoder->name, "nvenc") != nullptr;
+	sys->codecEncoderContext->max_b_frames = 0;
+	sys->codecEncoderContext->gop_size = (int)h264->FrameRate * 2;
+	sys->codecEncoderContext->flags |= AV_CODEC_FLAG_LOW_DELAY;
+	if (h264->RateControlMode == H264_RATECONTROL_VBR)
+	{
+		sys->codecEncoderContext->rc_max_rate = h264->BitRate;
+		sys->codecEncoderContext->rc_buffer_size = (int)(h264->BitRate / 4);
+	}
+
 	switch (h264->RateControlMode)
 	{
 		case H264_RATECONTROL_VBR:
@@ -564,7 +574,7 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 #endif
 	sys->codecEncoderContext->time_base =
 	    (AVRational){ 1, WINPR_ASSERTING_INT_CAST(int, h264->FrameRate) };
-	av_opt_set(sys->codecEncoderContext, "tune", "zerolatency", AV_OPT_SEARCH_CHILDREN);
+	av_opt_set(sys->codecEncoderContext, "tune", nvenc ? "ull" : "zerolatency", AV_OPT_SEARCH_CHILDREN);
 
 	sys->codecEncoderContext->flags |= AV_CODEC_FLAG_LOOP_FILTER;
 
@@ -581,12 +591,33 @@ static BOOL libavcodec_create_encoder_context(H264_CONTEXT* WINPR_RESTRICT h264)
 	else
 #endif
 	{
-		av_opt_set(sys->codecEncoderContext, "preset", "medium", AV_OPT_SEARCH_CHILDREN);
+		av_opt_set(sys->codecEncoderContext, "preset", nvenc ? "p3" : "veryfast", AV_OPT_SEARCH_CHILDREN);
+		if (nvenc)
+		{
+			av_opt_set_int(sys->codecEncoderContext, "zerolatency", 1, AV_OPT_SEARCH_CHILDREN);
+			av_opt_set_int(sys->codecEncoderContext, "rc-lookahead", 0, AV_OPT_SEARCH_CHILDREN);
+			av_opt_set_int(sys->codecEncoderContext, "delay", 0, AV_OPT_SEARCH_CHILDREN);
+		}
 		sys->codecEncoderContext->pix_fmt = h264->hevc444 ? AV_PIX_FMT_YUV444P : AV_PIX_FMT_YUV420P;
 	}
 
 	if (avcodec_open2(sys->codecEncoderContext, sys->codecEncoder, nullptr) < 0)
+	{
+		/* NVENC availability is only certain when the encoder is opened.
+		 * Both paths consume planar CPU input, so software fallback is safe. */
+		if (nvenc)
+		{
+			WLog_Print(h264->log, WLOG_WARN, "NVENC could not open; falling back to software H.264");
+			libavcodec_destroy_encoder_context(h264);
+			sys->codecEncoder = avcodec_find_encoder_by_name("libx264");
+			if (!sys->codecEncoder)
+				goto EXCEPTION;
+			return libavcodec_create_encoder_context(h264);
+		}
 		goto EXCEPTION;
+	}
+	WLog_Print(h264->log, WLOG_INFO, "H.264 encoder=%s bitrate=%u fps=%u B-frames=0",
+	           sys->codecEncoder->name, h264->BitRate, h264->FrameRate);
 
 	return TRUE;
 EXCEPTION:
@@ -1511,8 +1542,16 @@ static BOOL libavcodec_init(H264_CONTEXT* h264)
 #endif
 		if (!sys->codecEncoder)
 		{
-			sys->codecEncoder = avcodec_find_encoder(codecId);
-			h264->hwAccel = FALSE; /* not supported */
+			/* NVENC accepts planar CPU input and performs its own GPU upload.
+			 * Keep FreeRDP's NV12 hardware-surface path disabled for this backend. */
+			const char* selection = getenv("FREERDP_H264_ENCODER");
+			if ((codecId == AV_CODEC_ID_H264) && (!selection || (strcmp(selection, "software") != 0)))
+				sys->codecEncoder = avcodec_find_encoder_by_name("h264_nvenc");
+			if (!sys->codecEncoder && (codecId == AV_CODEC_ID_H264))
+				sys->codecEncoder = avcodec_find_encoder_by_name("libx264");
+			if (!sys->codecEncoder)
+				sys->codecEncoder = avcodec_find_encoder(codecId);
+			h264->hwAccel = FALSE;
 		}
 
 		if (!sys->codecEncoder)
