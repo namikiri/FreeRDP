@@ -1285,17 +1285,17 @@ static int x11_shadow_screen_grab(x11ShadowSubsystem* subsystem)
 		 * Ignore BadMatch error during image capture. The screen size may be
 		 * changed outside. We will resize to correct resolution at next frame
 		 */
-		XSetErrorHandler(x11_shadow_error_handler_for_capture);
+		XErrorHandler previous_handler = XSetErrorHandler(x11_shadow_error_handler_for_capture);
 
 		status = x11_shadow_screen_grab_disp_locked(subsystem, &image, &invalidRect);
-		if (status < 0)
-			goto fail_capture;
 
-		/* Restore the default error handler */
-		XSetErrorHandler(nullptr);
+		/* A transient capture failure must not leak the X11 display lock. */
 		XSync(subsystem->display, False);
+		XSetErrorHandler(previous_handler);
 		XUnlockDisplay(subsystem->display);
 	}
+	if (status < 0)
+		goto fail_capture;
 
 	if (status)
 	{
