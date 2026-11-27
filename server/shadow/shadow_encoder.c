@@ -603,6 +603,14 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 	encoder->lastAckframeId = 0;
 	encoder->lastAckTick = GetTickCount64();
 	encoder->gfxHeld = FALSE;
+	/* A new GFX negotiation has its own ACK state. The old client may have
+	 * suspended ACKs or acknowledged frames before discarding its surfaces. */
+	encoder->queueDepth = QUEUE_DEPTH_UNAVAILABLE;
+	encoder->everAcked = FALSE;
+	encoder->warnedNoAck = FALSE;
+	encoder->statsMaxInFlight = 0;
+	encoder->statsHeld = 0;
+	encoder->statsLogged = 0;
 	encoder->frameAck = freerdp_settings_get_bool(settings, FreeRDP_SurfaceFrameMarkerEnabled);
 	return 1;
 }

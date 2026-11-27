@@ -92,6 +92,9 @@ struct s_wts_tunnel
 	    tunnelBacklog;   /* Tunnel PDUs received from the client prior to the Soft-Sync Response. */
 	size_t backlogBytes; /* Total number of bytes in tunnelBacklog. */
 	BOOL written;        /* Indicates that tunnel PDUs have been queued and require flushing. */
+	UINT64 trafficLogged; /* Drain thread only: aggregate DVC payload bytes, not keepalives. */
+	UINT64 udpBytes;
+	UINT64 tcpBytes;
 };
 
 WINPR_ATTR_NODISCARD
@@ -569,12 +572,19 @@ BOOL wts_tunnel_send_message(WTSVirtualChannelManager* vcm, UINT32 id, const BYT
 	if (id == WTS_QUEUE_WAKE)
 		return TRUE;
 	if (id != WTS_QUEUE_TUNNEL)
+	{
+		if (id == WTS_QUEUE_TCP)
+			vcm->tunnel->tcpBytes += length;
 		return FALSE;
+	}
 
 	WINPR_ASSERT(vcm->client);
 	WINPR_ASSERT(vcm->client->context);
 	if (multitransport_queue_dvc(vcm->client->context->rdp->multitransport, buffer, length))
+	{
 		vcm->tunnel->written = TRUE;
+		vcm->tunnel->udpBytes += length;
+	}
 	else
 	{
 		WLog_ERR(TAG, "unable to write a dynamic channel PDU to the UDP tunnel");
@@ -592,6 +602,20 @@ BOOL wts_tunnel_after_drain(WTSVirtualChannelManager* vcm, BOOL status)
 	 * before Soft-Sync saw the flag; trigger the drain again. */
 	if (InterlockedCompareExchange(&vcm->tunnel->softSyncDue, 0, 0) != 0)
 		wts_tunnel_wake_drain(vcm);
+
+	/* Actual DVC payload routing is more useful than the mere existence of a UDP socket.
+	 * This runs on the drain thread, just like the counters above; no packet data is logged. */
+	const UINT64 now = GetTickCount64();
+	if ((now - vcm->tunnel->trafficLogged >= 10000) &&
+	    ((vcm->tunnel->udpBytes > 0) || (vcm->tunnel->tcpBytes > 0)))
+	{
+		WLog_INFO(TAG, "DVC output: UDP=%" PRIu64 " bytes, TCP=%" PRIu64
+		          " bytes, tunnel=%s", vcm->tunnel->udpBytes, vcm->tunnel->tcpBytes,
+		          InterlockedCompareExchange(&vcm->tunnel->tunnelReady, 0, 0) ? "ready" : "none");
+		vcm->tunnel->udpBytes = 0;
+		vcm->tunnel->tcpBytes = 0;
+		vcm->tunnel->trafficLogged = now;
+	}
 
 	/* the next drain starts clean */
 	const BOOL written = vcm->tunnel->written;

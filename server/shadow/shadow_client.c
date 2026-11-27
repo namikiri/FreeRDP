@@ -904,6 +904,11 @@ static inline void shadow_client_common_frame_acknowledge(rdpShadowClient* clien
 	client->encoder->lastAckframeId = frameId;
 	client->encoder->lastAckTick = GetTickCount64();
 	client->encoder->everAcked = TRUE;
+	if (client->encoder->warnedNoAck)
+	{
+		WLog_INFO(TAG, "gfx: frame acknowledgements resumed");
+		client->encoder->warnedNoAck = FALSE;
+	}
 }
 
 WINPR_ATTR_NODISCARD
@@ -3303,9 +3308,11 @@ static void shadow_client_sound_thread_stop(rdpShadowClient* client)
 	client->soundThread = nullptr;
 }
 
-/* A client that has never acknowledged a frame (and did not suspend the acknowledgements) still
- * gets one frame this often, so it is not frozen. A client that acknowledges is held at the limit:
- * one that stops reading for longer than TcpAckTimeout (9 s) is disconnected by TCP anyway. */
+/* A client may stop acknowledging after a GFX reset or a focus/minimize transition.
+ * Keep the regular in-flight limit, but probe once per stall interval so it can resume
+ * acknowledging. TCP's write timeout cannot detect a stalled GFX channel over UDP.
+ * UDP writeBlocked is checked independently before encoding, so a blocked link still
+ * accumulates damage rather than an unbounded queue of probe frames. */
 #define SHADOW_GFX_ACK_STALL_MS 2000u
 
 /* GFX flow control: TRUE when this round's frame must wait. The server sent every damaged frame
@@ -3332,13 +3339,13 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 		return FALSE;
 
 	const UINT64 now = GetTickCount64();
-	if (!encoder->everAcked && (now - encoder->lastAckTick >= SHADOW_GFX_ACK_STALL_MS))
+	if (now - encoder->lastAckTick >= SHADOW_GFX_ACK_STALL_MS)
 	{
 		if (!encoder->warnedNoAck)
 		{
 			encoder->warnedNoAck = TRUE;
 			WLog_WARN(TAG,
-			          "gfx: the client acknowledges no frame, one frame every %u ms (%" PRIu32
+			          "gfx: frame acknowledgements stalled, probing every %u ms (%" PRIu32
 			          " in flight)",
 			          SHADOW_GFX_ACK_STALL_MS, inFlight);
 		}
