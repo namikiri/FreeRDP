@@ -1681,7 +1681,18 @@ static BOOL shadow_client_send_avc444(rdpShadowClient* client, const BYTE* pSrcD
 	/* rc > 0 means new data */
 	if (rc > 0)
 	{
-		avc444.cbAvc420EncodedBitstream1 = rdpgfx_estimate_h264_avc420(&avc444.bitstream[0]);
+		/* avc444_compress returns luma and chroma in separate slots. On the wire,
+		 * LC=2 carries its chroma-only frame in bitstream 1 (the first slot),
+		 * with cbAvc420EncodedBitstream1=0 because no luma frame is present.
+		 * Keep both metablocks owned here so the common cleanup frees each once. */
+		if (avc444.LC == 2)
+		{
+			const RDPGFX_AVC420_BITMAP_STREAM luma = avc444.bitstream[0];
+			avc444.bitstream[0] = avc444.bitstream[1];
+			avc444.bitstream[1] = luma;
+		}
+		avc444.cbAvc420EncodedBitstream1 =
+		    (avc444.LC == 2) ? 0 : rdpgfx_estimate_h264_avc420(&avc444.bitstream[0]);
 		cmd->extra = (void*)&avc444;
 		error =
 		    wrapRdpgfxSurfaceFrameCommand(client->encoder, client->rdpgfx, cmd, cmdstart, cmdend);
