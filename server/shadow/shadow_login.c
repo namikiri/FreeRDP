@@ -163,7 +163,11 @@ static BOOL submit(rdpShadowClient* client) {
  client->mayView=client->server->mayView;client->mayInteract=client->server->mayInteract;
  client->inLobby=!client->mayView;login->pending=FALSE;login->dirty=TRUE;
  xkb_state_unref(login->state);login->state=NULL;xkb_keymap_unref(login->keymap);login->keymap=NULL;
- if(shadow_client_channels_authenticated(client)!=CHANNEL_RC_OK)return FALSE;
+ /* Optional desktop channels normally start during post-connect.  Starting them
+  * after an interactive login re-enters drdynvc on mstsc and can make it resend
+  * RDPGFX CapsAdvertise for an already confirmed graphics channel.  Windows then
+  * treats the second CapsConfirm as a protocol error.  This private login mode is
+  * intentionally screen-and-input only; keep the already-open GFX/DISP channels. */
  const RECTANGLE_16 full={0,0,(UINT16)freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopWidth),(UINT16)freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopHeight)};
  EnterCriticalSection(&client->lock);BOOL ok=region16_union_rect(&client->invalidRegion,&client->invalidRegion,&full);LeaveCriticalSection(&client->lock);
  WLog_INFO(TAG,"PAM login accepted; desktop access enabled");return ok;
