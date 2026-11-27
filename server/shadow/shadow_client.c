@@ -1215,21 +1215,12 @@ static UINT shadow_client_rdpgfx_caps_advertise(RdpgfxServerContext* context,
 	const UINT64 fingerprint = shadow_client_gfx_caps_fingerprint(capsAdvertise);
 	if (client->areGfxCapsReady)
 	{
-		if (client->gfxCapsAdvertiseSeen &&
-		    (client->gfxCapsAdvertiseFingerprint == fingerprint))
-		{
-			WLog_WARN(TAG,
-			          "ignoring duplicate GFX CapsAdvertise after capability negotiation "
-			          "(fingerprint=%016" PRIx64 ")",
-			          fingerprint);
-			return CHANNEL_RC_OK;
-		}
-
-		WLog_ERR(TAG,
-		         "received changed GFX CapsAdvertise after capability negotiation "
-		         "(old=%016" PRIx64 ", new=%016" PRIx64 ")",
-		         client->gfxCapsAdvertiseFingerprint, fingerprint);
-		return ERROR_INVALID_DATA;
+		WLog_WARN(TAG,
+		          "reinitializing GFX after repeated CapsAdvertise "
+		          "(old=%016" PRIx64 ", new=%016" PRIx64 ")",
+		          client->gfxCapsAdvertiseFingerprint, fingerprint);
+		client->areGfxCapsReady = FALSE;
+		client->gfxCapsResetPending = TRUE;
 	}
 	client->gfxCapsAdvertiseSeen = TRUE;
 	client->gfxCapsAdvertiseFingerprint = fingerprint;
@@ -3696,6 +3687,18 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 				const UINT error = rdpgfx_server_handle_messages(client->rdpgfx);
 				if (error != CHANNEL_RC_OK)
 					goto fail;
+
+				if (client->gfxCapsResetPending)
+				{
+					/* A fresh CapsAdvertise means the client discarded its GFX state.
+					 * Do not delete the old surface on the new state; create everything
+					 * again with ResetGraphics before sending the next full frame. */
+					gfxstatus.gfxSurfaceCreated = FALSE;
+					if (shadow_encoder_reset(client->encoder) < 0)
+						goto fail;
+					client->gfxCapsResetPending = FALSE;
+					shadow_client_mark_invalid(client, 0, nullptr);
+				}
 			}
 		}
 #endif

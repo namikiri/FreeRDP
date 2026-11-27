@@ -179,6 +179,7 @@ extern "C"
 		RDPGFX_CAPSET confirmedCaps; /** @since version 3.25.0 */
 		BOOL gfxCapsAdvertiseSeen;
 		UINT64 gfxCapsAdvertiseFingerprint;
+		BOOL gfxCapsResetPending;
 		/** sound samples and volume: a thread of their own sends them, so that a frame being
 		 *  encoded does not hold the sound back
 		 *  @since version 3.34.0 */
