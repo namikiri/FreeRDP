@@ -273,7 +273,7 @@ static int shadow_encoder_init_h264(rdpShadowEncoder* encoder)
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_FRAMERATE,
 	                             encoder->server->h264FrameRate))
 		goto fail;
-	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_QP, encoder->server->h264QP))
+	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_QP, encoder->h264CurrentQP))
 		goto fail;
 	if (!h264_context_set_option(encoder->h264, H264_CONTEXT_OPTION_HW_ACCEL,
 	                             (UINT32)encoder->server->h264HwAccel))
@@ -495,6 +495,23 @@ static int shadow_encoder_uninit_h264(rdpShadowEncoder* encoder)
 	return 1;
 }
 
+BOOL shadow_encoder_set_h264_qp(rdpShadowEncoder* encoder, UINT32 qp)
+{
+	WINPR_ASSERT(encoder);
+	if (encoder->server->h264RateControlMode != H264_RATECONTROL_CQP)
+		return TRUE;
+	qp = MIN(qp, 51u);
+	if (encoder->h264CurrentQP == qp)
+		return TRUE;
+	/* FFmpeg/NVENC consumes QP while opening the codec. Recreate only the H.264
+	 * context; its next output is a self-contained IDR with fresh SPS/PPS and the
+	 * RDPGFX surface itself remains valid. */
+	if (shadow_encoder_uninit_h264(encoder) < 0)
+		return FALSE;
+	encoder->h264CurrentQP = qp;
+	return TRUE;
+}
+
 #if defined(WITH_GFX_AV1)
 static int shadow_encoder_uninit_av1(rdpShadowEncoder* encoder)
 {
@@ -592,6 +609,8 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 	if (status < 0)
 		return -1;
 
+	encoder->h264BaseQP = encoder->server->h264QP;
+	encoder->h264CurrentQP = encoder->h264BaseQP;
 	status = shadow_encoder_prepare(encoder, codecs);
 
 	if (status < 0)
@@ -613,6 +632,12 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 	encoder->statsLogged = 0;
 	encoder->udpWriteBlockedSince = 0;
 	encoder->udpWriteBlockedEvents = 0;
+	encoder->udpPacingHeld = FALSE;
+	encoder->udpPacingSince = 0;
+	encoder->statsUdpHeld = 0;
+	encoder->statsUdpMaxQueueMs = 0;
+	encoder->udpLastCongestion = 0;
+	encoder->udpQualityLastChange = 0;
 	encoder->frameAck = freerdp_settings_get_bool(settings, FreeRDP_SurfaceFrameMarkerEnabled);
 	return 1;
 }
@@ -736,6 +761,8 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 	encoder->server = server;
 	encoder->fps = encoder->server->h264FrameRate;
 	encoder->maxFps = encoder->server->h264FrameRate;
+	encoder->h264BaseQP = encoder->server->h264QP;
+	encoder->h264CurrentQP = encoder->h264BaseQP;
 	encoder->lastAckTick = GetTickCount64();
 	{
 		/* like xrdp's XRDP_GFX_FRAMES_IN_FLIGHT; 0 turns the limit off */

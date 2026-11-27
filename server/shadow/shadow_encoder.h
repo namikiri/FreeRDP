@@ -84,6 +84,15 @@ struct rdp_shadow_encoder
 	/* Diagnostic timing for reliable UDP backpressure. Zero while writable. */
 	UINT64 udpWriteBlockedSince;
 	UINT64 udpWriteBlockedEvents;
+	/* Proactive pacing before the reliable UDP queue reaches writeBlocked. */
+	BOOL udpPacingHeld;
+	UINT64 udpPacingSince;
+	UINT64 statsUdpHeld;
+	UINT64 statsUdpMaxQueueMs;
+	UINT32 h264BaseQP;
+	UINT32 h264CurrentQP;
+	UINT64 udpLastCongestion;
+	UINT64 udpQualityLastChange;
 
 	/* GFX RFX dirty tile skipping (shadow_rfx_dirty.c): snapshot of the last
 	 * encoded content (BGRX copy sharing the surface geometry) plus per tile
@@ -105,6 +114,7 @@ extern "C"
 	WINPR_ATTR_NODISCARD int shadow_encoder_reset(rdpShadowEncoder* encoder);
 	WINPR_ATTR_NODISCARD int shadow_encoder_prepare(rdpShadowEncoder* encoder, UINT32 codecs);
 	WINPR_ATTR_NODISCARD UINT32 shadow_encoder_create_frame_id(rdpShadowEncoder* encoder);
+	WINPR_ATTR_NODISCARD BOOL shadow_encoder_set_h264_qp(rdpShadowEncoder* encoder, UINT32 qp);
 
 	void shadow_encoder_free(rdpShadowEncoder* encoder);
 

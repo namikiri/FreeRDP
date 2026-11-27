@@ -3346,6 +3346,142 @@ static void shadow_client_sound_thread_stop(rdpShadowClient* client)
  * UDP writeBlocked is checked independently before encoding, so a blocked link still
  * accumulates damage rather than an unbounded queue of probe frames. */
 #define SHADOW_GFX_ACK_STALL_MS 2000u
+#define SHADOW_UDP_QUALITY_DEGRADE_MS 250u
+#define SHADOW_UDP_QUALITY_STEP_MS 1000u
+#define SHADOW_UDP_QUALITY_RECOVER_MS 10000u
+#define SHADOW_UDP_QUALITY_QP_STEP 3u
+#define SHADOW_UDP_QUALITY_QP_RANGE 9u
+
+static void shadow_client_udp_adjust_quality(rdpShadowEncoder* encoder, UINT64 now, BOOL congested)
+{
+	WINPR_ASSERT(encoder);
+	if (encoder->server->h264RateControlMode != H264_RATECONTROL_CQP)
+		return;
+
+	if (congested)
+	{
+		encoder->udpLastCongestion = now;
+		if ((encoder->udpPacingSince == 0) ||
+		    (now - encoder->udpPacingSince < SHADOW_UDP_QUALITY_DEGRADE_MS) ||
+		    ((encoder->udpQualityLastChange != 0) &&
+		     (now - encoder->udpQualityLastChange < SHADOW_UDP_QUALITY_STEP_MS)))
+			return;
+		const UINT32 maxQp = MIN(51u, encoder->h264BaseQP + SHADOW_UDP_QUALITY_QP_RANGE);
+		const UINT32 oldQp = encoder->h264CurrentQP;
+		const UINT32 qp = MIN(maxQp, oldQp + SHADOW_UDP_QUALITY_QP_STEP);
+		if ((qp != oldQp) && shadow_encoder_set_h264_qp(encoder, qp))
+		{
+			encoder->udpQualityLastChange = now;
+			WLog_INFO(TAG, "gfx: adaptive H.264 quality reduced from QP %" PRIu32
+			                   " to %" PRIu32 " during UDP congestion",
+			          oldQp, qp);
+		}
+		return;
+	}
+
+	if ((encoder->h264CurrentQP <= encoder->h264BaseQP) ||
+	    (now - encoder->udpLastCongestion < SHADOW_UDP_QUALITY_RECOVER_MS) ||
+	    (now - encoder->udpQualityLastChange < SHADOW_UDP_QUALITY_RECOVER_MS))
+		return;
+	const UINT32 oldQp = encoder->h264CurrentQP;
+	const UINT32 qp = MAX(encoder->h264BaseQP, oldQp - SHADOW_UDP_QUALITY_QP_STEP);
+	if (shadow_encoder_set_h264_qp(encoder, qp))
+	{
+		encoder->udpQualityLastChange = now;
+		WLog_INFO(TAG, "gfx: adaptive H.264 quality restored from QP %" PRIu32 " to %" PRIu32,
+		          oldQp, qp);
+	}
+}
+
+/* Keep no more than about one congestion window of encoded graphics queued in the reliable
+ * UDP tunnel. The transport's hard writeBlocked threshold is two windows; waiting earlier
+ * prevents dynamic CQP content from building seconds of stale video. While waiting, Shadow
+ * merges damage and later sends only the newest screen state. The half-window release point
+ * provides hysteresis. */
+WINPR_ATTR_NODISCARD
+static BOOL shadow_client_udp_must_wait(rdpShadowClient* client)
+{
+#if defined(WITH_RDPEUDP_SERVER)
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->encoder);
+	rdpShadowEncoder* encoder = client->encoder;
+	const UINT64 now = GetTickCount64();
+	FreeRDP_UdpSendState state = WINPR_C_ARRAY_INIT;
+	state.size = sizeof(state);
+	if (!freerdp_peer_get_udp_send_state(client->context.peer, &state))
+	{
+		encoder->udpPacingHeld = FALSE;
+		encoder->udpPacingSince = 0;
+		shadow_client_udp_adjust_quality(encoder, now, FALSE);
+		return FALSE;
+	}
+
+	if (state.writeBlocked)
+	{
+		if (!encoder->udpPacingHeld)
+		{
+			encoder->udpPacingHeld = TRUE;
+			encoder->udpPacingSince = now;
+		}
+		if (encoder->udpWriteBlockedSince == 0)
+		{
+			encoder->udpWriteBlockedSince = now;
+			encoder->udpWriteBlockedEvents++;
+			WLog_INFO(TAG,
+			          "gfx: UDP output backpressure started; deferring surface updates "
+			          "(rtt=%" PRIu32 " ms, event=%" PRIu64 ")",
+			          state.rttMs, encoder->udpWriteBlockedEvents);
+		}
+		encoder->statsUdpHeld++;
+		shadow_client_udp_adjust_quality(encoder, now, TRUE);
+		return TRUE;
+	}
+
+	if ((state.rttMs == 0) || (state.rateBytesPerSecond == 0))
+	{
+		encoder->udpPacingHeld = FALSE;
+		encoder->udpPacingSince = 0;
+		shadow_client_udp_adjust_quality(encoder, now, FALSE);
+		return FALSE;
+	}
+	const UINT64 windowBytes = (state.rateBytesPerSecond * state.rttMs) / 1000u;
+	if (windowBytes == 0)
+		return FALSE;
+	const UINT64 queueMs = (state.queuedBytes * 1000u) / state.rateBytesPerSecond;
+	encoder->statsUdpMaxQueueMs = MAX(encoder->statsUdpMaxQueueMs, queueMs);
+
+	const BOOL wait = encoder->udpPacingHeld ? (state.queuedBytes > windowBytes / 2u)
+	                                             : (state.queuedBytes >= windowBytes);
+	if (wait)
+	{
+		if (!encoder->udpPacingHeld)
+		{
+			encoder->udpPacingHeld = TRUE;
+			encoder->udpPacingSince = now;
+		}
+		encoder->statsUdpHeld++;
+		shadow_client_udp_adjust_quality(encoder, now, TRUE);
+		return TRUE;
+	}
+
+	if (encoder->udpPacingHeld)
+	{
+		const UINT64 duration = now - encoder->udpPacingSince;
+		if (duration >= 100)
+			WLog_INFO(TAG,
+			          "gfx: adaptive UDP pacing resumed after %" PRIu64
+			          " ms (queue=%" PRIu64 " bytes, rate=%" PRIu64
+			          " bytes/s, rtt=%" PRIu32 " ms)",
+			          duration, state.queuedBytes, state.rateBytesPerSecond, state.rttMs);
+		encoder->udpPacingHeld = FALSE;
+		encoder->udpPacingSince = 0;
+	}
+	shadow_client_udp_adjust_quality(encoder, now, FALSE);
+#else
+	WINPR_UNUSED(client);
+#endif
+	return FALSE;
+}
 
 /* GFX flow control: TRUE when this round's frame must wait. The server sent every damaged frame
  * however far the client was behind, and on a slow link the frames queued up in TCP for seconds:
@@ -3359,6 +3495,9 @@ static BOOL shadow_client_gfx_must_wait(rdpShadowClient* client, const SHADOW_GF
 	WINPR_ASSERT(status);
 	rdpShadowEncoder* encoder = client->encoder;
 	WINPR_ASSERT(encoder);
+
+	if (shadow_client_udp_must_wait(client))
+		return TRUE;
 
 	if ((encoder->maxInFlight == 0) || !status->gfxOpened || !client->areGfxCapsReady ||
 	    !freerdp_settings_get_bool(client->context.settings, FreeRDP_SupportGraphicsPipeline))
@@ -3398,15 +3537,20 @@ static void shadow_client_gfx_stats(rdpShadowClient* client)
 	const UINT64 now = GetTickCount64();
 	if (now - encoder->statsLogged < 5000)
 		return;
-	if ((encoder->statsLogged != 0) && (encoder->statsHeld > 0))
+	if ((encoder->statsLogged != 0) && ((encoder->statsHeld > 0) || (encoder->statsUdpHeld > 0)))
 		WLog_INFO(TAG,
 		          "gfx: ACK flow control held %" PRIu64
 		          " update round(s), max in-flight=%" PRIu32 "/%" PRIu32
-		          ", ACK age=%" PRIu64 " ms, client queue=%" PRIu32 ", fps=%" PRIu32,
+		          ", ACK age=%" PRIu64 " ms, client queue=%" PRIu32
+		          ", fps=%" PRIu32 "; UDP pacing held %" PRIu64
+		          " round(s), max queue=%" PRIu64 " ms",
 		          encoder->statsHeld, encoder->statsMaxInFlight, encoder->maxInFlight,
-		          now - encoder->lastAckTick, encoder->queueDepth, encoder->fps);
+		          now - encoder->lastAckTick, encoder->queueDepth, encoder->fps,
+		          encoder->statsUdpHeld, encoder->statsUdpMaxQueueMs);
 	encoder->statsMaxInFlight = 0;
 	encoder->statsHeld = 0;
+	encoder->statsUdpHeld = 0;
+	encoder->statsUdpMaxQueueMs = 0;
 	encoder->statsLogged = now;
 }
 
