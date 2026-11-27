@@ -248,6 +248,7 @@ static void shadow_client_context_free(freerdp_peer* peer, rdpContext* context)
 	if (server && server->clients)
 		ArrayList_Remove(server->clients, (void*)client);
 
+	shadow_login_free(client);
 	shadow_client_autodetect_uninit(client);
 	shadow_encoder_free(client->encoder);
 
@@ -619,6 +620,9 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	          freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
 	          freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
 
+	if (shadow_login_enabled(client) && !client->login && !shadow_login_begin(client))
+		return FALSE;
+
 	if (shadow_client_channels_post_connect(client) != CHANNEL_RC_OK)
 		return FALSE;
 
@@ -635,7 +639,7 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 			return FALSE;
 	}
 
-	if (server->authentication && !(freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity) ||
+	if (server->authentication && !shadow_login_pending(client) && !(freerdp_settings_get_bool(settings, FreeRDP_NlaSecurity) ||
 	                                freerdp_settings_get_bool(settings, FreeRDP_ExtSecurity)))
 	{
 		if (subsystem->Authenticate)
@@ -656,7 +660,7 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 		}
 	}
 
-	if (subsystem->ClientConnect)
+	if (!shadow_login_pending(client) && subsystem->ClientConnect)
 	{
 		return subsystem->ClientConnect(subsystem, client);
 	}
@@ -801,7 +805,7 @@ static BOOL shadow_client_activate(freerdp_peer* peer)
 
 	shadow_reset_desktop_resize(client);
 	client->activated = TRUE;
-	client->inLobby = !(client->mayView);
+	client->inLobby = shadow_login_pending(client) || !(client->mayView);
 
 	if (shadow_encoder_reset(client->encoder) < 0)
 	{
@@ -2668,7 +2672,9 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	if (!settings || !server)
 		return FALSE;
 
-	surface = client->inLobby ? server->lobby : server->surface;
+	if (shadow_login_pending(client) && !shadow_login_render(client))
+		return FALSE;
+	surface = shadow_login_surface(client);
 
 	if (!surface)
 		return FALSE;
@@ -2721,7 +2727,7 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	if (!region16_intersect_rect(&invalidRegion, &invalidRegion, &surfaceRect))
 		goto out;
 
-	if (server->shareSubRect)
+	if (server->shareSubRect && !shadow_login_pending(client))
 	{
 		if (!region16_intersect_rect(&invalidRegion, &invalidRegion, &(server->subRect)))
 			goto out;
@@ -2743,7 +2749,7 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	SrcFormat = surface->format;
 
 	/* Move to new pSrcData / nXSrc / nYSrc according to sub rect */
-	if (server->shareSubRect)
+	if (server->shareSubRect && !shadow_login_pending(client))
 	{
 		INT32 subX = 0;
 		INT32 subY = 0;
@@ -3015,7 +3021,7 @@ static inline BOOL shadow_client_no_surface_update(rdpShadowClient* client,
 	WINPR_ASSERT(client);
 	server = client->server;
 	WINPR_ASSERT(server);
-	surface = client->inLobby ? server->lobby : server->surface;
+	surface = shadow_login_surface(client);
 	EnterCriticalSection(&surface->lock);
 	const BOOL rc = shadow_client_surface_update(client, &(surface->invalidRegion));
 	LeaveCriticalSection(&surface->lock);
@@ -3418,7 +3424,7 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		 * is done: peer->CheckFileDescriptor blocks this thread during the TLS
 		 * and NLA handshake for as long as the (not yet authenticated) peer wants,
 		 * and before activation there is nothing to send anyway. */
-		if (!UpdateSubscriber && client->activated)
+		if (!UpdateSubscriber && client->activated && !shadow_login_pending(client))
 		{
 			UpdateSubscriber = shadow_multiclient_get_subscriber(subsystem->updateEvent);
 
@@ -3467,6 +3473,8 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 		                  SOFTSYNC_TCP_TO_UDP) != 0;
 		if (udp && (timeout > 1000))
 			timeout = 1000;
+		if (shadow_login_dirty(client) && timeout > 50)
+			timeout = 50;
 		status = WaitForMultipleObjects(nCount, events, FALSE, timeout);
 
 		if (status == WAIT_FAILED)
@@ -3648,6 +3656,17 @@ static DWORD WINAPI shadow_client_thread(LPVOID arg)
 			}
 		}
 #endif
+
+		/* Login form updates are private and do not need a desktop capture round. */
+		if (shadow_login_dirty(client) && client->activated && !client->suppressOutput &&
+		    (!freerdp_settings_get_bool(settings, FreeRDP_SupportGraphicsPipeline) ||
+		     (gfxstatus.gfxOpened && client->areGfxCapsReady)) &&
+		    !shadow_client_gfx_must_wait(client, &gfxstatus))
+		{
+			if (!shadow_client_send_surface_update(client, &gfxstatus))
+				goto fail;
+			shadow_login_clean(client);
+		}
 
 		/* an acknowledgement (or a stall) let the waiting damage go: one frame of the surface as
 		 * it is now, not the frames that were skipped */
@@ -3873,6 +3892,9 @@ static BOOL shadow_client_dispatch_msg(rdpShadowClient* client, wMessage* messag
 {
 	if (!client || !message)
 		return FALSE;
+
+	if (shadow_login_pending(client))
+		return TRUE;
 
 	/* Add reference when it is posted */
 	shadow_msg_out_addref(message);

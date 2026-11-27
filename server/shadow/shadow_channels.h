@@ -37,6 +37,7 @@ extern "C"
 #endif
 
 	WINPR_ATTR_NODISCARD UINT shadow_client_channels_post_connect(rdpShadowClient* client);
+	UINT shadow_client_channels_authenticated(rdpShadowClient* client);
 	void shadow_client_channels_free(rdpShadowClient* client);
 
 #ifdef __cplusplus

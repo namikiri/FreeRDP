@@ -136,6 +136,8 @@ static BOOL shadow_input_synchronize_event(rdpInput* input, UINT32 flags)
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
+	if (shadow_login_pending(client))
+		return shadow_login_sync(client, flags);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 
@@ -157,6 +159,8 @@ static BOOL shadow_input_keyboard_event(rdpInput* input, UINT16 flags, UINT8 cod
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
+	if (shadow_login_pending(client) || shadow_login_owns_key(client, flags, code))
+		return shadow_login_key(client, flags, code);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 
@@ -178,6 +182,8 @@ static BOOL shadow_input_unicode_keyboard_event(rdpInput* input, UINT16 flags, U
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
+	if (shadow_login_pending(client) || shadow_login_owns_unicode(client, flags, code))
+		return shadow_login_unicode(client, flags, code);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 
@@ -195,6 +201,8 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
+	if (shadow_login_pending(client) || shadow_login_owns_mouse(client, flags))
+		return shadow_login_mouse(client, flags, x, y);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 
@@ -235,6 +243,8 @@ static BOOL shadow_input_rel_mouse_event(rdpInput* input, UINT16 flags, INT16 xD
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
 
+	if (shadow_login_pending(client))
+		return TRUE;
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 
@@ -259,6 +269,8 @@ static BOOL shadow_input_extended_mouse_event(rdpInput* input, UINT16 flags, UIN
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
+	if (shadow_login_pending(client))
+		return TRUE;
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
 	WINPR_ASSERT(subsystem);
 

@@ -25,7 +25,7 @@
 #include "shadow_channels.h"
 #include "shadow_cliprdr.h"
 
-UINT shadow_client_channels_post_connect(rdpShadowClient* client)
+UINT shadow_client_channels_authenticated(rdpShadowClient* client)
 {
 	if (WTSVirtualChannelManagerIsChannelJoined(client->vcm, ENCOMSP_SVC_CHANNEL_NAME))
 	{
@@ -53,6 +53,14 @@ UINT shadow_client_channels_post_connect(rdpShadowClient* client)
 		if (shadow_client_cliprdr_init(client) < 0)
 			return ERROR_NOT_READY;
 	}
+
+	return CHANNEL_RC_OK;
+}
+
+UINT shadow_client_channels_post_connect(rdpShadowClient* client)
+{
+	if (!shadow_login_pending(client) && shadow_client_channels_authenticated(client)!=CHANNEL_RC_OK)
+		return ERROR_NOT_READY;
 
 	if (shadow_client_rdpgfx_init(client) < 0)
 		return ERROR_NOT_READY;

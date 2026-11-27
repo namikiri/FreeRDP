@@ -189,6 +189,7 @@ extern "C"
 		 *  @since version 3.34.0 */
 		BYTE keysDown[128];
 		DispServerContext* disp; /** @since version 3.34.0 */
+		void* login; /* Private per-connection PAM login state. */
 	};
 
 	struct rdp_shadow_server

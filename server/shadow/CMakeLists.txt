@@ -24,6 +24,8 @@ set(SRCS
     shadow_client.h
     shadow_autodetect.c
     shadow_autodetect.h
+    shadow_login.c
+    shadow_login.h
     shadow_lobby.c
     shadow_lobby.h
     shadow_input.c
@@ -79,7 +81,12 @@ if(WITH_RDTK)
   list(APPEND LIBS rdtk)
 endif()
 
-list(APPEND LIBS freerdp-server)
+find_path(SHADOW_CAIRO_INCLUDE_DIR cairo/cairo.h REQUIRED)
+find_library(SHADOW_CAIRO_LIBRARY NAMES cairo REQUIRED)
+find_path(SHADOW_XKB_INCLUDE_DIR xkbcommon/xkbcommon.h REQUIRED)
+find_library(SHADOW_XKB_LIBRARY NAMES xkbcommon REQUIRED)
+target_include_directories(${MODULE_NAME} PRIVATE ${SHADOW_CAIRO_INCLUDE_DIR} ${SHADOW_XKB_INCLUDE_DIR})
+list(APPEND LIBS freerdp-server ${SHADOW_CAIRO_LIBRARY} ${SHADOW_XKB_LIBRARY})
 if(WITH_WINPR_TOOLS)
   target_compile_definitions(${MODULE_NAME} PRIVATE WITH_WINPR_TOOLS)
   list(APPEND LIBS winpr-tools)
