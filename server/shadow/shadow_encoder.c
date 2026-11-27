@@ -611,6 +611,8 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 	encoder->statsMaxInFlight = 0;
 	encoder->statsHeld = 0;
 	encoder->statsLogged = 0;
+	encoder->udpWriteBlockedSince = 0;
+	encoder->udpWriteBlockedEvents = 0;
 	encoder->frameAck = freerdp_settings_get_bool(settings, FreeRDP_SurfaceFrameMarkerEnabled);
 	return 1;
 }

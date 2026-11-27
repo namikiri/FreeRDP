@@ -729,6 +729,20 @@ static void shadow_client_udp_write_unblocked(void* custom)
 {
 	rdpShadowClient* client = custom;
 	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->encoder);
+	if (client->encoder->udpWriteBlockedSince != 0)
+	{
+		FreeRDP_UdpSendState state = WINPR_C_ARRAY_INIT;
+		state.size = sizeof(state);
+		const UINT64 now = GetTickCount64();
+		const UINT64 duration = now - client->encoder->udpWriteBlockedSince;
+		(void)freerdp_peer_get_udp_send_state(client->context.peer, &state);
+		WLog_INFO(TAG,
+		          "gfx: UDP output resumed after %" PRIu64 " ms of backpressure "
+		          "(rtt=%" PRIu32 " ms, event=%" PRIu64 ")",
+		          duration, state.rttMs, client->encoder->udpWriteBlockedEvents);
+		client->encoder->udpWriteBlockedSince = 0;
+	}
 	if (!shadow_client_refresh_request(client))
 		WLog_WARN(TAG, "unable to request a frame after the UDP tunnel regained capacity");
 }
@@ -2733,6 +2747,15 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 	sendState.size = sizeof(sendState);
 	if (freerdp_peer_get_udp_send_state(context->peer, &sendState) && sendState.writeBlocked)
 	{
+		if (client->encoder->udpWriteBlockedSince == 0)
+		{
+			client->encoder->udpWriteBlockedSince = GetTickCount64();
+			client->encoder->udpWriteBlockedEvents++;
+			WLog_INFO(TAG,
+			          "gfx: UDP output backpressure started; deferring surface updates "
+			          "(rtt=%" PRIu32 " ms, event=%" PRIu64 ")",
+			          sendState.rttMs, client->encoder->udpWriteBlockedEvents);
+		}
 		BOOL kept = TRUE;
 		EnterCriticalSection(&surface->lock);
 		EnterCriticalSection(&(client->lock));
@@ -3375,11 +3398,13 @@ static void shadow_client_gfx_stats(rdpShadowClient* client)
 	const UINT64 now = GetTickCount64();
 	if (now - encoder->statsLogged < 5000)
 		return;
-	if (encoder->statsLogged != 0)
-		WLog_DBG(TAG,
-		         "gfx: at most %" PRIu32 " of %" PRIu32 " frames in flight, %" PRIu64
-		         " round(s) waited",
-		         encoder->statsMaxInFlight, encoder->maxInFlight, encoder->statsHeld);
+	if ((encoder->statsLogged != 0) && (encoder->statsHeld > 0))
+		WLog_INFO(TAG,
+		          "gfx: ACK flow control held %" PRIu64
+		          " update round(s), max in-flight=%" PRIu32 "/%" PRIu32
+		          ", ACK age=%" PRIu64 " ms, client queue=%" PRIu32 ", fps=%" PRIu32,
+		          encoder->statsHeld, encoder->statsMaxInFlight, encoder->maxInFlight,
+		          now - encoder->lastAckTick, encoder->queueDepth, encoder->fps);
 	encoder->statsMaxInFlight = 0;
 	encoder->statsHeld = 0;
 	encoder->statsLogged = now;

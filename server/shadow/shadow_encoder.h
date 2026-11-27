@@ -81,6 +81,9 @@ struct rdp_shadow_encoder
 	UINT32 statsMaxInFlight;
 	UINT64 statsHeld;
 	UINT64 statsLogged;
+	/* Diagnostic timing for reliable UDP backpressure. Zero while writable. */
+	UINT64 udpWriteBlockedSince;
+	UINT64 udpWriteBlockedEvents;
 
 	/* GFX RFX dirty tile skipping (shadow_rfx_dirty.c): snapshot of the last
 	 * encoded content (BGRX copy sharing the surface geometry) plus per tile
