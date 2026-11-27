@@ -5,7 +5,6 @@
 #include <freerdp/log.h>
 #include <cairo/cairo.h>
 #include <xkbcommon/xkbcommon.h>
-#include <pwd.h>
 #include <unistd.h>
 #include <stdlib.h>
 #include <string.h>
@@ -63,11 +62,9 @@ static BOOL set_layout(ShadowLogin* login, BOOL russian) {
 }
 BOOL shadow_login_begin(rdpShadowClient* client) {
  ShadowLogin* login=calloc(1,sizeof(*login));if(!login)return FALSE;
- client->login=login;login->pending=TRUE;login->dirty=TRUE;login->focus=1;
+ client->login=login;login->pending=TRUE;login->dirty=TRUE;login->focus=0;
  login->xkb=xkb_context_new(XKB_CONTEXT_NO_FLAGS);
  if(!login->xkb || !set_layout(login,FALSE))return FALSE;
- struct passwd storage;struct passwd* account=NULL;char accountBuffer[4096];
- if(getpwuid_r(geteuid(),&storage,accountBuffer,sizeof(accountBuffer),&account)==0 && account && account->pw_name)(void)snprintf(login->user,sizeof(login->user),"%s",account->pw_name);
  client->mayView=FALSE;client->mayInteract=FALSE;client->inLobby=TRUE;
  WLog_INFO(TAG,"Private PAM login screen enabled");
  return TRUE;
@@ -98,10 +95,18 @@ BOOL shadow_login_render(rdpShadowClient* client) {
  cairo_t* cr=cairo_create(image);rect(cr,0,0,w,h,0x101828);
  double scale=scale_for(w,h);cairo_translate(cr,(w-720*scale)/2,(h-540*scale)/2);cairo_scale(cr,scale,scale);
  rect(cr,48,24,624,492,0x1D2939);cairo_select_font_face(cr,"DejaVu Sans",CAIRO_FONT_SLANT_NORMAL,CAIRO_FONT_WEIGHT_NORMAL);
- text(cr,88,87,28,0xF9FAFB,"Вход на компьютер");
- text(cr,88,120,15,0x98A2B3,"Введите учётные данные Linux");
- text(cr,88,169,15,0xD0D5DD,"Пользователь");
- text(cr,88,263,15,0xD0D5DD,"Пароль");
+ char hostname[256]={0},title[272];
+ if(gethostname(hostname,sizeof(hostname)-1)!=0)(void)snprintf(hostname,sizeof(hostname),"Computer");
+ hostname[sizeof(hostname)-1]=0;
+ (void)snprintf(title,sizeof(title),"%s login",hostname);
+ double titleSize=28;
+ cairo_text_extents_t titleExtents;
+ cairo_set_font_size(cr,titleSize);cairo_text_extents(cr,title,&titleExtents);
+ if(titleExtents.width>544)titleSize*=544/titleExtents.width;
+ text(cr,88,87,titleSize,0xF9FAFB,title);
+ text(cr,88,120,15,0x98A2B3,"Wellcum away from here");
+ text(cr,88,169,15,0xD0D5DD,"Username");
+ text(cr,88,263,15,0xD0D5DD,"Password");
  for(unsigned i=0;i<2;i++) {
   double y=i?280:186;
   rect(cr,86,y-2,548,54,login->focus==i?0x53B1FD:0x475467);
@@ -112,13 +117,12 @@ BOOL shadow_login_render(rdpShadowClient* client) {
   if(login->selectAll && login->focus==i)rect(cr,100,y+8,520,32,0x1849A9);
   text(cr,102,y+33,21,0xF9FAFB,i?mask:login->user);cairo_restore(cr);
  }
- rect(cr,88,357,408,52,0x1570EF);text(cr,251,391,19,0xFFFFFF,"Войти");
+ rect(cr,88,357,408,52,0x1570EF);text(cr,251,391,19,0xFFFFFF,"Sign in");
  rect(cr,516,357,116,52,0x344054);text(cr,542,391,18,0xFFFFFF,login->russian?"RU":"EN");
  const BOOL caps=xkb_state_mod_name_is_active(login->state,XKB_MOD_NAME_CAPS,XKB_STATE_MODS_LOCKED)>0;
- if(login->failures)text(cr,88,445,14,0xFDA29B,"Не удалось войти. Проверьте логин и пароль.");
- else if(caps)text(cr,88,445,14,0xFEC84B,"Включён Caps Lock");
- else text(cr,88,445,14,0x98A2B3,"Tab — следующее поле, Enter — войти");
- text(cr,88,479,13,0x98A2B3,"EN / RU: кнопка справа или Alt+Shift");
+ if(login->failures)text(cr,88,145,14,0xFDA29B,"Sign-in failed. Check your username and password.");
+ else if(caps)text(cr,88,145,14,0xFEC84B,"Caps Lock is on");
+ text(cr,88,479,13,0x98A2B3,"И вообще, хули ты тут забыл?");
  BOOL ok=cairo_status(cr)==CAIRO_STATUS_SUCCESS && cairo_surface_status(image)==CAIRO_STATUS_SUCCESS;
  cairo_destroy(cr);cairo_surface_flush(image);cairo_surface_destroy(image);
  RECTANGLE_16 full={0,0,(UINT16)w,(UINT16)h};
@@ -154,7 +158,7 @@ static BOOL submit(rdpShadowClient* client) {
  if(login->user[0] && login->password[0] && client->subsystem->Authenticate)
   result=client->subsystem->Authenticate(client->subsystem,client,login->user,"",login->password);
  SecureZeroMemory(login->password,sizeof(login->password));login->selectAll=FALSE;login->surrogate=0;
- if(result<0){login->failures++;login->dirty=TRUE;login->focus=1;WLog_WARN(TAG,"PAM login rejected");return login->failures<10;}
+ if(result<0){login->failures++;login->dirty=TRUE;login->focus=login->user[0]?1:0;WLog_WARN(TAG,"PAM login rejected");return login->failures<10;}
  if(client->subsystem->ClientConnect && !client->subsystem->ClientConnect(client->subsystem,client))return FALSE;
  client->mayView=client->server->mayView;client->mayInteract=client->server->mayInteract;
  client->inLobby=!client->mayView;login->pending=FALSE;login->dirty=TRUE;
