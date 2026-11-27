@@ -82,10 +82,14 @@ static void text(cairo_t* cr,double x,double y,double size,unsigned rgb,const ch
  color(cr,rgb);cairo_set_font_size(cr,size);cairo_move_to(cr,x,y);cairo_show_text(cr,value);
 }
 static double scale_for(UINT32 w,UINT32 h) { double a=w/720.,b=h/540.;return a<b?(a<1?a:1):(b<1?b:1); }
+static void login_surface_size(const rdpShadowClient* client,UINT32* w,UINT32* h) {
+ const BOOL scaled=client->gfxScaleCandidate || client->gfxScaledOutput;
+ *w=scaled?client->gfxSourceWidth:freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopWidth);
+ *h=scaled?client->gfxSourceHeight:freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopHeight);
+}
 BOOL shadow_login_render(rdpShadowClient* client) {
  ShadowLogin* login=login_of(client);if(!login || !login->pending)return TRUE;
- const UINT32 w=freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopWidth);
- const UINT32 h=freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopHeight);
+ UINT32 w=0,h=0;login_surface_size(client,&w,&h);
  if(!w || !h || w>16384 || h>16384)return FALSE;
  if(!login->surface)login->surface=shadow_surface_new(client->server,0,0,w,h);
  if(!login->surface || !shadow_surface_resize(login->surface,0,0,w,h))return FALSE;
@@ -168,7 +172,8 @@ static BOOL submit(rdpShadowClient* client) {
   * RDPGFX CapsAdvertise for an already confirmed graphics channel.  Windows then
   * treats the second CapsConfirm as a protocol error.  This private login mode is
   * intentionally screen-and-input only; keep the already-open GFX/DISP channels. */
- const RECTANGLE_16 full={0,0,(UINT16)freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopWidth),(UINT16)freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopHeight)};
+ UINT32 fullWidth=0,fullHeight=0;login_surface_size(client,&fullWidth,&fullHeight);
+ const RECTANGLE_16 full={0,0,(UINT16)fullWidth,(UINT16)fullHeight};
  EnterCriticalSection(&client->lock);BOOL ok=region16_union_rect(&client->invalidRegion,&client->invalidRegion,&full);LeaveCriticalSection(&client->lock);
  WLog_INFO(TAG,"PAM login accepted; desktop access enabled");return ok;
 }
@@ -239,7 +244,7 @@ BOOL shadow_login_mouse(rdpShadowClient* client,UINT16 flags,UINT16 x,UINT16 y) 
  if(flags&PTR_FLAGS_BUTTON1)login->mouseHeld=(flags&PTR_FLAGS_DOWN)!=0;
  if(!login->pending)return TRUE;
  if((flags&(PTR_FLAGS_BUTTON1|PTR_FLAGS_DOWN))!=(PTR_FLAGS_BUTTON1|PTR_FLAGS_DOWN))return TRUE;
- UINT32 w=freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopWidth),h=freerdp_settings_get_uint32(client->context.settings,FreeRDP_DesktopHeight);
+ UINT32 w=0,h=0;login_surface_size(client,&w,&h);
  double scale=scale_for(w,h),px=(x-(w-720*scale)/2)/scale,py=(y-(h-540*scale)/2)/scale;
  if(px>=88 && px<=632 && py>=186 && py<=236)login->focus=0;
  else if(px>=88 && px<=632 && py>=280 && py<=330)login->focus=1;

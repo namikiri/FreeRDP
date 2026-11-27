@@ -56,6 +56,86 @@ static BOOL shadow_avc420_enabled(const rdpShadowClient* client);
 WINPR_ATTR_NODISCARD
 static BOOL shadow_avc444_enabled(const rdpShadowClient* client);
 
+static void shadow_client_source_size(const rdpShadowClient* client, UINT32* width, UINT32* height)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(client->server);
+	WINPR_ASSERT(client->server->surface);
+	WINPR_ASSERT(width);
+	WINPR_ASSERT(height);
+
+	*width = client->server->surface->width;
+	*height = client->server->surface->height;
+	if (client->server->shareSubRect)
+	{
+		*width = client->server->subRect.right - client->server->subRect.left;
+		*height = client->server->subRect.bottom - client->server->subRect.top;
+	}
+}
+
+static void shadow_client_update_scaled_target(rdpShadowClient* client)
+{
+	WINPR_ASSERT(client);
+
+	const UINT32 sourceWidth = client->gfxSourceWidth;
+	const UINT32 sourceHeight = client->gfxSourceHeight;
+	const UINT32 outputWidth = client->gfxOutputWidth;
+	const UINT32 outputHeight = client->gfxOutputHeight;
+	if ((sourceWidth == 0) || (sourceHeight == 0) || (outputWidth == 0) || (outputHeight == 0))
+	{
+		client->gfxTargetOriginX = 0;
+		client->gfxTargetOriginY = 0;
+		client->gfxTargetWidth = sourceWidth;
+		client->gfxTargetHeight = sourceHeight;
+		return;
+	}
+
+	/* Preserve the source aspect ratio. Integer arithmetic deliberately rounds the
+	 * fitted side down so the mapping can never extend past the graphics output. */
+	if ((UINT64)outputWidth * sourceHeight <= (UINT64)outputHeight * sourceWidth)
+	{
+		client->gfxTargetWidth = outputWidth;
+		client->gfxTargetHeight =
+		    WINPR_ASSERTING_INT_CAST(UINT32, ((UINT64)sourceHeight * outputWidth) / sourceWidth);
+	}
+	else
+	{
+		client->gfxTargetHeight = outputHeight;
+		client->gfxTargetWidth =
+		    WINPR_ASSERTING_INT_CAST(UINT32, ((UINT64)sourceWidth * outputHeight) / sourceHeight);
+	}
+	client->gfxTargetWidth = MAX(client->gfxTargetWidth, 1u);
+	client->gfxTargetHeight = MAX(client->gfxTargetHeight, 1u);
+	client->gfxTargetOriginX = (outputWidth - client->gfxTargetWidth) / 2u;
+	client->gfxTargetOriginY = (outputHeight - client->gfxTargetHeight) / 2u;
+}
+
+static UINT16 shadow_client_scale_pointer_coordinate(UINT32 coordinate, UINT32 source,
+                                                     UINT32 origin, UINT32 target)
+{
+	if ((source == 0) || (target == 0))
+		return 0;
+	coordinate = MIN(coordinate, source - 1u);
+	const UINT64 scaled = origin + ((UINT64)coordinate * target) / source;
+	return WINPR_ASSERTING_INT_CAST(UINT16, MIN(scaled, (UINT64)UINT16_MAX));
+}
+
+static BOOL shadow_client_scaled_map_supported(const RDPGFX_CAPSET* caps)
+{
+	WINPR_ASSERT(caps);
+
+	switch (caps->version)
+	{
+		case RDPGFX_CAPVERSION_105:
+		case RDPGFX_CAPVERSION_106:
+			return TRUE;
+		case RDPGFX_CAPVERSION_107:
+			return (caps->flags & RDPGFX_CAPS_FLAG_SCALEDMAP_DISABLE) == 0;
+		default:
+			return FALSE;
+	}
+}
+
 /* See https://github.com/FreeRDP/FreeRDP/issues/10413
  *
  * Microsoft ditched support for RFX and multiple rectangles in BitmapUpdate for
@@ -126,8 +206,9 @@ WINPR_ATTR_NODISCARD
 static inline BOOL shadow_client_rdpgfx_new_surface(rdpShadowClient* client)
 {
 	UINT error = CHANNEL_RC_OK;
-	RDPGFX_CREATE_SURFACE_PDU createSurface;
-	RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU surfaceToOutput;
+	RDPGFX_CREATE_SURFACE_PDU createSurface = WINPR_C_ARRAY_INIT;
+	RDPGFX_MAP_SURFACE_TO_OUTPUT_PDU surfaceToOutput = WINPR_C_ARRAY_INIT;
+	RDPGFX_MAP_SURFACE_TO_SCALED_OUTPUT_PDU scaledSurfaceToOutput = WINPR_C_ARRAY_INIT;
 	RdpgfxServerContext* context = nullptr;
 	rdpSettings* settings = nullptr;
 
@@ -137,10 +218,16 @@ static inline BOOL shadow_client_rdpgfx_new_surface(rdpShadowClient* client)
 	settings = ((rdpContext*)client)->settings;
 	WINPR_ASSERT(settings);
 
-	WINPR_ASSERT(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) <= UINT16_MAX);
-	WINPR_ASSERT(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) <= UINT16_MAX);
-	createSurface.width = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
-	createSurface.height = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+	const UINT32 sourceWidth = client->gfxScaledOutput
+	                               ? client->gfxSourceWidth
+	                               : freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+	const UINT32 sourceHeight = client->gfxScaledOutput
+	                                ? client->gfxSourceHeight
+	                                : freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+	WINPR_ASSERT(sourceWidth <= UINT16_MAX);
+	WINPR_ASSERT(sourceHeight <= UINT16_MAX);
+	createSurface.width = (UINT16)sourceWidth;
+	createSurface.height = (UINT16)sourceHeight;
 	createSurface.pixelFormat = GFX_PIXEL_FORMAT_XRGB_8888;
 	createSurface.surfaceId = client->surfaceId;
 	surfaceToOutput.outputOriginX = 0;
@@ -155,7 +242,20 @@ static inline BOOL shadow_client_rdpgfx_new_surface(rdpShadowClient* client)
 		return FALSE;
 	}
 
-	IFCALLRET(context->MapSurfaceToOutput, error, context, &surfaceToOutput);
+	if (client->gfxScaledOutput)
+	{
+		shadow_client_update_scaled_target(client);
+		scaledSurfaceToOutput.outputOriginX = client->gfxTargetOriginX;
+		scaledSurfaceToOutput.outputOriginY = client->gfxTargetOriginY;
+		scaledSurfaceToOutput.targetWidth = client->gfxTargetWidth;
+		scaledSurfaceToOutput.targetHeight = client->gfxTargetHeight;
+		scaledSurfaceToOutput.surfaceId = client->surfaceId;
+		IFCALLRET(context->MapSurfaceToScaledOutput, error, context, &scaledSurfaceToOutput);
+	}
+	else
+	{
+		IFCALLRET(context->MapSurfaceToOutput, error, context, &surfaceToOutput);
+	}
 
 	if (error)
 	{
@@ -207,10 +307,24 @@ static inline BOOL shadow_client_rdpgfx_reset_graphic(rdpShadowClient* client)
 	settings = client->context.settings;
 	WINPR_ASSERT(settings);
 
-	pdu.width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
-	pdu.height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
-	pdu.monitorCount = client->subsystem->numMonitors;
-	pdu.monitorDefArray = client->subsystem->monitors;
+	MONITOR_DEF scaledMonitor = WINPR_C_ARRAY_INIT;
+	if (client->gfxScaledOutput)
+	{
+		pdu.width = client->gfxOutputWidth;
+		pdu.height = client->gfxOutputHeight;
+		scaledMonitor.right = WINPR_ASSERTING_INT_CAST(INT32, pdu.width - 1u);
+		scaledMonitor.bottom = WINPR_ASSERTING_INT_CAST(INT32, pdu.height - 1u);
+		scaledMonitor.flags = 1;
+		pdu.monitorCount = 1;
+		pdu.monitorDefArray = &scaledMonitor;
+	}
+	else
+	{
+		pdu.width = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+		pdu.height = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+		pdu.monitorCount = client->subsystem->numMonitors;
+		pdu.monitorDefArray = client->subsystem->monitors;
+	}
 	IFCALLRET(context->ResetGraphics, error, context, &pdu);
 
 	if (error)
@@ -435,10 +549,15 @@ static inline void shadow_client_mark_invalid(rdpShadowClient* client, UINT32 nu
 	else
 	{
 		RECTANGLE_16 screenRegion = WINPR_C_ARRAY_INIT;
-		WINPR_ASSERT(freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) <= UINT16_MAX);
-		WINPR_ASSERT(freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) <= UINT16_MAX);
-		screenRegion.right = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
-		screenRegion.bottom = (UINT16)freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+		const BOOL scaled = client->gfxScaleCandidate || client->gfxScaledOutput;
+		const UINT32 width = scaled ? client->gfxSourceWidth
+		                            : freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+		const UINT32 height = scaled ? client->gfxSourceHeight
+		                             : freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+		WINPR_ASSERT(width <= UINT16_MAX);
+		WINPR_ASSERT(height <= UINT16_MAX);
+		screenRegion.right = (UINT16)width;
+		screenRegion.bottom = (UINT16)height;
 		if (!shadow_client_invalidate_rect(client, &screenRegion))
 			goto fail;
 	}
@@ -487,6 +606,19 @@ static inline BOOL shadow_client_recalc_desktop_size(rdpShadowClient* client)
 	WINPR_ASSERT(width <= UINT16_MAX);
 	WINPR_ASSERT(height >= 0);
 	WINPR_ASSERT(height <= UINT16_MAX);
+	if (client->gfxScaleCandidate && !client->gfxScaledOutput)
+	{
+		/* GFX capabilities arrive after ordinary RDP activation. Keep a source
+		 * change during that short interval from collapsing the requested output. */
+		client->gfxSourceWidth = (UINT32)width;
+		client->gfxSourceHeight = (UINT32)height;
+		shadow_client_update_scaled_target(client);
+		return FALSE;
+	}
+	if (client->gfxScaledOutput)
+		return (client->gfxSourceWidth != (UINT32)width) ||
+		       (client->gfxSourceHeight != (UINT32)height);
+
 	return (freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth) != (UINT32)width ||
 	        freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight) != (UINT32)height);
 }
@@ -620,6 +752,26 @@ static BOOL shadow_client_post_connect(freerdp_peer* peer)
 	          freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight),
 	          freerdp_settings_get_uint32(settings, FreeRDP_ColorDepth));
 
+	shadow_client_source_size(client, &client->gfxSourceWidth, &client->gfxSourceHeight);
+	client->gfxOutputWidth = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+	client->gfxOutputHeight = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+	client->gfxScaleCandidate =
+	    freerdp_settings_get_bool(settings, FreeRDP_SupportGraphicsPipeline) &&
+	    (client->gfxOutputWidth >= client->gfxSourceWidth) &&
+	    (client->gfxOutputHeight >= client->gfxSourceHeight) &&
+	    ((client->gfxOutputWidth > client->gfxSourceWidth) ||
+	     (client->gfxOutputHeight > client->gfxSourceHeight));
+	if (client->gfxScaleCandidate)
+	{
+		shadow_client_update_scaled_target(client);
+		WLog_INFO(TAG,
+		          "GFX client-side scaling candidate: source %" PRIu32 "x%" PRIu32
+		          ", output %" PRIu32 "x%" PRIu32 ", desktop scale %" PRIu32 "%%",
+		          client->gfxSourceWidth, client->gfxSourceHeight, client->gfxOutputWidth,
+		          client->gfxOutputHeight,
+		          freerdp_settings_get_uint32(settings, FreeRDP_DesktopScaleFactor));
+	}
+
 	if (shadow_login_enabled(client) && !client->login && !shadow_login_begin(client))
 		return FALSE;
 
@@ -677,28 +829,54 @@ static inline void shadow_client_convert_rects(rdpShadowClient* client, RECTANGL
 	WINPR_ASSERT(dst);
 	WINPR_ASSERT(src || (numRects == 0));
 
-	if (client->server->shareSubRect)
+	for (UINT32 i = 0; i < numRects; i++)
 	{
-		UINT16 offsetX = client->server->subRect.left;
-		UINT16 offsetY = client->server->subRect.top;
+		const RECTANGLE_16 source = src[i];
+		RECTANGLE_16 converted = source;
 
-		for (UINT32 i = 0; i < numRects; i++)
+		if (client->gfxScaledOutput)
 		{
-			const RECTANGLE_16* s = &src[i];
-			RECTANGLE_16* d = &dst[i];
+			const UINT32 left = MAX((UINT32)source.left, client->gfxTargetOriginX);
+			const UINT32 top = MAX((UINT32)source.top, client->gfxTargetOriginY);
+			const UINT32 right = MIN((UINT32)source.right,
+			                         client->gfxTargetOriginX + client->gfxTargetWidth);
+			const UINT32 bottom = MIN((UINT32)source.bottom,
+			                          client->gfxTargetOriginY + client->gfxTargetHeight);
+			if ((right <= left) || (bottom <= top))
+			{
+				converted = (RECTANGLE_16)WINPR_C_ARRAY_INIT;
+			}
+			else
+			{
+				const UINT64 relativeLeft = left - client->gfxTargetOriginX;
+				const UINT64 relativeTop = top - client->gfxTargetOriginY;
+				const UINT64 relativeRight = right - client->gfxTargetOriginX;
+				const UINT64 relativeBottom = bottom - client->gfxTargetOriginY;
+				converted.left = WINPR_ASSERTING_INT_CAST(
+				    UINT16, relativeLeft * client->gfxSourceWidth / client->gfxTargetWidth);
+				converted.top = WINPR_ASSERTING_INT_CAST(
+				    UINT16, relativeTop * client->gfxSourceHeight / client->gfxTargetHeight);
+				converted.right = WINPR_ASSERTING_INT_CAST(
+				    UINT16, MIN((UINT64)client->gfxSourceWidth,
+				                (relativeRight * client->gfxSourceWidth +
+				                 client->gfxTargetWidth - 1u) /
+				                    client->gfxTargetWidth));
+				converted.bottom = WINPR_ASSERTING_INT_CAST(
+				    UINT16, MIN((UINT64)client->gfxSourceHeight,
+				                (relativeBottom * client->gfxSourceHeight +
+				                 client->gfxTargetHeight - 1u) /
+				                    client->gfxTargetHeight));
+			}
+		}
 
-			d->left = s->left + offsetX;
-			d->right = s->right + offsetX;
-			d->top = s->top + offsetY;
-			d->bottom = s->bottom + offsetY;
-		}
-	}
-	else
-	{
-		if (src != dst)
+		if (client->server->shareSubRect && !shadow_login_pending(client))
 		{
-			CopyMemory(dst, src, numRects * sizeof(RECTANGLE_16));
+			converted.left += client->server->subRect.left;
+			converted.right += client->server->subRect.left;
+			converted.top += client->server->subRect.top;
+			converted.bottom += client->server->subRect.top;
 		}
+		dst[i] = converted;
 	}
 }
 
@@ -1012,6 +1190,27 @@ static UINT shadow_client_send_caps_confirm(RdpgfxServerContext* context, rdpSha
 	UINT rc = context->CapsConfirm(context, pdu);
 	client->areGfxCapsReady = (rc == CHANNEL_RC_OK);
 	client->confirmedCaps = *pdu->capsSet;
+	if (client->areGfxCapsReady && client->gfxScaleCandidate)
+	{
+		client->gfxScaledOutput = shadow_client_scaled_map_supported(pdu->capsSet);
+		if (client->gfxScaledOutput)
+		{
+			WLog_INFO(TAG,
+			          "GFX client-side scaling enabled: source %" PRIu32 "x%" PRIu32
+			          " -> target %" PRIu32 "x%" PRIu32 "+%" PRIu32 "+%" PRIu32,
+			          client->gfxSourceWidth, client->gfxSourceHeight, client->gfxTargetWidth,
+			          client->gfxTargetHeight, client->gfxTargetOriginX,
+			          client->gfxTargetOriginY);
+		}
+		else
+		{
+			client->gfxScaleCandidate = FALSE;
+			WLog_WARN(TAG,
+			          "selected GFX capability does not support scaled surface mapping; "
+			          "falling back to a %" PRIu32 "x%" PRIu32 " desktop",
+			          client->gfxSourceWidth, client->gfxSourceHeight);
+		}
+	}
 
 	char buffer[128] = WINPR_C_ARRAY_INIT;
 	WLog_INFO(TAG, "selected GFX caps %s [0x%08" PRIx32 "] flags=%s",
@@ -2866,8 +3065,12 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			    freerdp_settings_get_bool(settings, FreeRDP_GfxProgressive);
 			if (fullframegfx)
 			{
-				nWidth = freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
-				nHeight = freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
+				nWidth = client->gfxScaledOutput
+				             ? client->gfxSourceWidth
+				             : freerdp_settings_get_uint32(settings, FreeRDP_DesktopWidth);
+				nHeight = client->gfxScaledOutput
+				              ? client->gfxSourceHeight
+				              : freerdp_settings_get_uint32(settings, FreeRDP_DesktopHeight);
 			}
 
 			/* Create primary surface if have not */
@@ -2890,7 +3093,9 @@ static BOOL shadow_client_send_surface_update(rdpShadowClient* client, SHADOW_GF
 			ret = shadow_client_send_surface_gfx(
 			    client, pSrcData, nSrcStep, SrcFormat, fullframegfx ? 0 : (UINT16)nXSrc,
 			    fullframegfx ? 0 : (UINT16)nYSrc, (UINT16)nWidth, (UINT16)nHeight,
-			    (UINT16)surface->width, (UINT16)surface->height, &damage);
+			    (UINT16)(client->gfxScaledOutput ? client->gfxSourceWidth : surface->width),
+			    (UINT16)(client->gfxScaledOutput ? client->gfxSourceHeight : surface->height),
+			    &damage);
 		}
 		else
 		{
@@ -2981,10 +3186,19 @@ static BOOL shadow_client_gfx_resize(rdpShadowClient* client, SHADOW_GFX_STATUS*
 		return FALSE;
 	pStatus->gfxSurfaceCreated = FALSE;
 
-	if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, width))
-		return FALSE;
-	if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, height))
-		return FALSE;
+	if (client->gfxScaledOutput)
+	{
+		client->gfxSourceWidth = width;
+		client->gfxSourceHeight = height;
+		shadow_client_update_scaled_target(client);
+	}
+	else
+	{
+		if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopWidth, width))
+			return FALSE;
+		if (!freerdp_settings_set_uint32(settings, FreeRDP_DesktopHeight, height))
+			return FALSE;
+	}
 
 	if (!shadow_client_rdpgfx_reset_graphic(client))
 		return FALSE;
@@ -3004,8 +3218,19 @@ static BOOL shadow_client_gfx_resize(rdpShadowClient* client, SHADOW_GFX_STATUS*
 	LeaveCriticalSection(&(client->lock));
 	shadow_client_mark_invalid(client, 0, nullptr);
 
-	WLog_INFO(TAG, "Client %s resized to %" PRIu32 "x%" PRIu32 " by Reset Graphics",
-	          client->context.peer->hostname, width, height);
+	if (client->gfxScaledOutput)
+	{
+		WLog_INFO(TAG,
+		          "Client %s remapped source %" PRIu32 "x%" PRIu32 " to %" PRIu32 "x%" PRIu32
+		          "+%" PRIu32 "+%" PRIu32 " by Reset Graphics",
+		          client->context.peer->hostname, width, height, client->gfxTargetWidth,
+		          client->gfxTargetHeight, client->gfxTargetOriginX, client->gfxTargetOriginY);
+	}
+	else
+	{
+		WLog_INFO(TAG, "Client %s resized to %" PRIu32 "x%" PRIu32 " by Reset Graphics",
+		          client->context.peer->hostname, width, height);
+	}
 	return TRUE;
 }
 
@@ -3127,6 +3352,15 @@ static int shadow_client_subsystem_process_message(rdpShadowClient* client, wMes
 			{
 				pointerPosition.xPos -= client->server->subRect.left;
 				pointerPosition.yPos -= client->server->subRect.top;
+			}
+			if (client->gfxScaledOutput)
+			{
+				pointerPosition.xPos = shadow_client_scale_pointer_coordinate(
+				    pointerPosition.xPos, client->gfxSourceWidth, client->gfxTargetOriginX,
+				    client->gfxTargetWidth);
+				pointerPosition.yPos = shadow_client_scale_pointer_coordinate(
+				    pointerPosition.yPos, client->gfxSourceHeight, client->gfxTargetOriginY,
+				    client->gfxTargetHeight);
 			}
 
 			if (client->activated)

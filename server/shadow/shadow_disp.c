@@ -152,6 +152,14 @@ static UINT shadow_disp_monitor_layout(DispServerContext* context,
 
 	if (!client->mayInteract || (pdu->NumMonitors == 0))
 		return CHANNEL_RC_OK;
+	/* A scaled GFX session deliberately keeps the console framebuffer unchanged.
+	 * Its output dimensions came from the client's initial desktop request, so a
+	 * later display-control layout must not resize Xorg behind that mapping. */
+	if (client->gfxScaleCandidate || client->gfxScaledOutput)
+	{
+		WLog_DBG(TAG, "ignoring display-control layout while GFX output scaling is active");
+		return CHANNEL_RC_OK;
+	}
 
 	const DISPLAY_CONTROL_MONITOR_LAYOUT* monitor = &pdu->Monitors[0];
 	for (UINT32 x = 0; x < pdu->NumMonitors; x++)

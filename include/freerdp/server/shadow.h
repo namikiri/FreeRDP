@@ -193,6 +193,20 @@ extern "C"
 		BYTE keysDown[128];
 		DispServerContext* disp; /** @since version 3.34.0 */
 		void* login; /* Private per-connection PAM login state. */
+
+		/* The console framebuffer can be smaller than the client's graphics output.
+		 * In that case RDPGFX scales the source surface on the client instead of
+		 * resizing or encoding the console at the client's pixel dimensions. */
+		BOOL gfxScaleCandidate;
+		BOOL gfxScaledOutput;
+		UINT32 gfxSourceWidth;
+		UINT32 gfxSourceHeight;
+		UINT32 gfxOutputWidth;
+		UINT32 gfxOutputHeight;
+		UINT32 gfxTargetOriginX;
+		UINT32 gfxTargetOriginY;
+		UINT32 gfxTargetWidth;
+		UINT32 gfxTargetHeight;
 	};
 
 	struct rdp_shadow_server

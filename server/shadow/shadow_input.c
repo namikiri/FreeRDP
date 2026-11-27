@@ -17,6 +17,7 @@
  */
 
 #include <winpr/assert.h>
+#include <winpr/cast.h>
 #include <freerdp/config.h>
 
 #include <freerdp/log.h>
@@ -28,6 +29,32 @@
 #define KEY_INDEX_EXTENDED 0x100
 #define KEY_INDEX_EXTENDED1 0x200
 #define KEY_INDEX_COUNT 0x400
+
+static UINT16 shadow_input_unscale_coordinate(UINT16 coordinate, UINT32 origin, UINT32 target,
+                                              UINT32 source)
+{
+	if ((target == 0) || (source == 0) || (coordinate <= origin))
+		return 0;
+	if ((UINT32)coordinate >= origin + target)
+		return WINPR_ASSERTING_INT_CAST(UINT16, source - 1u);
+
+	const UINT64 relative = (UINT32)coordinate - origin;
+	return WINPR_ASSERTING_INT_CAST(UINT16, MIN((UINT64)source - 1u, relative * source / target));
+}
+
+static void shadow_input_unscale_point(const rdpShadowClient* client, UINT16* x, UINT16* y)
+{
+	WINPR_ASSERT(client);
+	WINPR_ASSERT(x);
+	WINPR_ASSERT(y);
+	if (!client->gfxScaledOutput)
+		return;
+
+	*x = shadow_input_unscale_coordinate(*x, client->gfxTargetOriginX, client->gfxTargetWidth,
+	                                     client->gfxSourceWidth);
+	*y = shadow_input_unscale_coordinate(*y, client->gfxTargetOriginY, client->gfxTargetHeight,
+	                                     client->gfxSourceHeight);
+}
 
 WINPR_ATTR_NODISCARD
 static size_t shadow_input_key_index(UINT16 flags, UINT8 code)
@@ -201,6 +228,7 @@ static BOOL shadow_input_mouse_event(rdpInput* input, UINT16 flags, UINT16 x, UI
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
+	shadow_input_unscale_point(client, &x, &y);
 	if (shadow_login_pending(client) || shadow_login_owns_mouse(client, flags))
 		return shadow_login_mouse(client, flags, x, y);
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
@@ -269,6 +297,7 @@ static BOOL shadow_input_extended_mouse_event(rdpInput* input, UINT16 flags, UIN
 	rdpShadowClient* client = (rdpShadowClient*)input->context;
 	WINPR_ASSERT(client);
 	WINPR_ASSERT(client->server);
+	shadow_input_unscale_point(client, &x, &y);
 	if (shadow_login_pending(client))
 		return TRUE;
 	rdpShadowSubsystem* subsystem = client->server->subsystem;
