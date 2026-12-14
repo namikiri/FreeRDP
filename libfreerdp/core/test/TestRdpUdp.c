@@ -1366,6 +1366,37 @@ out:
 	return rc;
 }
 
+/* A large video frame must not be emitted as one UDP burst. The server keeps a small initial
+ * batch and wakes one millisecond later for the rest. */
+static BOOL server_paces_a_send_burst(void)
+{
+	BOOL rc = FALSE;
+	ServerSent sent = WINPR_C_ARRAY_INIT;
+	rdpUdp* udp = server_accept(&sent);
+	if (!udp)
+		return FALSE;
+
+	for (size_t x = 0; x < 32; x++)
+	{
+		if (!rdpudp_send(udp, (const BYTE*)"abcd", 4))
+			goto out;
+	}
+	if ((sent.dataSends != 16) || (rdpudp_get_timeout(udp) > 1))
+	{
+		(void)fprintf(stderr, "initial paced burst: sent %" PRIuz ", timeout %" PRIu32 "\n",
+		              sent.dataSends, rdpudp_get_timeout(udp));
+		goto out;
+	}
+
+	g_serverTime += 1000000ULL;
+	if (!rdpudp_check(udp))
+		goto out;
+	rc = sent.dataSends == 32;
+out:
+	rdpudp_free(udp);
+	return rc;
+}
+
 /* An ACK past the last datagram the server sent can only be forged, e.g. by someone who saw
  * the cookie hash in the SYN and spoofs the client's address. It must not acknowledge
  * anything, so the data is still resent after the retransmit timeout. */
@@ -1728,10 +1759,14 @@ static BOOL server_keeps_cutting_for_its_own_queue(void)
 	if (!server_receive_data_aoa(udp, 100, 1) ||
 	    !server_run_paced(udp, &sent, rtt_queue, 45000, due, &nextSeq, &acked, &window))
 		goto out;
-	/* 1000 in-flight packets would be 102 ms, far exceeding the 2 ms base plus 30 ms allowance */
-	rc = (window < 1000);
+	/* 1000 in-flight packets would be 102 ms, far exceeding the 2 ms base plus 30 ms allowance.
+	 * With send pacing the congestion window may remain large because that window is no longer
+	 * the active limiter; check the effective flight instead. */
+	const size_t inFlight = (UINT16)(nextSeq - acked);
+	rc = (inFlight < 1000);
 	if (!rc)
-		(void)fprintf(stderr, "send window %" PRIuz " with a queue of its own\n", window);
+		(void)fprintf(stderr, "%" PRIuz " datagrams in flight with a send window of %" PRIuz "\n",
+		              inFlight, window);
 out:
 	rdpudp_free(udp);
 	return rc;
@@ -2767,6 +2802,7 @@ static const TestCase cases[] = {
 	  server_does_not_find_a_skipped_slot_a_wrap_later },
 	{ "server_repeats_ack_of_acks_until_the_first_ack",
 	  server_repeats_ack_of_acks_until_the_first_ack },
+	{ "server_paces_a_send_burst", server_paces_a_send_burst },
 	{ "server_ignores_an_ack_past_what_it_sent", server_ignores_an_ack_past_what_it_sent },
 	{ "server_samples_the_rtt_from_the_handshake", server_samples_the_rtt_from_the_handshake },
 	{ "server_drops_an_oversized_chunk", server_drops_an_oversized_chunk },

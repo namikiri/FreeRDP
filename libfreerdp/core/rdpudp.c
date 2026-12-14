@@ -128,6 +128,15 @@ typedef enum WINPR_C23_ENUM_TYPE(uint8_t)
 #define RDPUDP_MAX_IN_FLIGHT 4096
 #define RDPUDP_CLIENT_MAX_IN_FLIGHT 64
 
+/* A server's congestion window can contain thousands of datagrams. Sending the whole window
+ * in one call overflows a default Linux UDP send buffer long before congestion control can see
+ * the loss. Keep a small burst for efficiency, then spread the remainder over millisecond
+ * worker ticks. The congestion window remains the long-term rate limit. */
+#define RDPUDP_SERVER_PACING_INITIAL_BURST 16u
+#define RDPUDP_SERVER_PACING_MAX_BURST 64u
+#define RDPUDP_SERVER_PACING_TOKENS_PER_INTERVAL 16u
+#define RDPUDP_SERVER_PACING_INTERVAL_MS 1u
+
 /* Datagrams in flight are found by sequence number through an index with one entry per
  * 16-bit sequence number. RDP-UDP2 numbers are 16 bit, so a resend under a new number
  * cannot land on an entry still in use. */
@@ -409,6 +418,9 @@ struct rdp_udp
 	UINT32 reportRoundUsed;
 	UINT32 peerWindow;
 	wQueue* sendQueue;
+	UINT32 sendPaceTokens; /* server: datagrams available in the current pacing interval */
+	UINT64 sendPaceTick;   /* server: time at which sendPaceTokens were last replenished */
+	BOOL sendPaceStarted;
 	UINT32 initialSequence;
 	UINT32 nextSource;
 	UINT32 nextCoded;
@@ -1530,12 +1542,47 @@ static BOOL span_has_room(const rdpUdp* udp)
 	return seq16_diff(WINPR_ASSERTING_INT_CAST(UINT16, udp->nextCoded), base) < limit;
 }
 
+static void server_pacing_refill(rdpUdp* udp)
+{
+	WINPR_ASSERT(udp);
+	if (!udp->server)
+		return;
+
+	const UINT64 now = now_ms(udp);
+	if (!udp->sendPaceStarted)
+	{
+		udp->sendPaceStarted = TRUE;
+		udp->sendPaceTick = now;
+		udp->sendPaceTokens = RDPUDP_SERVER_PACING_INITIAL_BURST;
+		return;
+	}
+
+	if (now <= udp->sendPaceTick)
+		return;
+	const UINT64 intervals = (now - udp->sendPaceTick) / RDPUDP_SERVER_PACING_INTERVAL_MS;
+	if (intervals == 0)
+		return;
+	if (intervals >= RDPUDP_SERVER_PACING_MAX_BURST / RDPUDP_SERVER_PACING_TOKENS_PER_INTERVAL)
+		udp->sendPaceTokens = RDPUDP_SERVER_PACING_MAX_BURST;
+	else
+	{
+		const UINT32 added = WINPR_ASSERTING_INT_CAST(
+		    UINT32, intervals * RDPUDP_SERVER_PACING_TOKENS_PER_INTERVAL);
+		udp->sendPaceTokens += added;
+		if (udp->sendPaceTokens > RDPUDP_SERVER_PACING_MAX_BURST)
+			udp->sendPaceTokens = RDPUDP_SERVER_PACING_MAX_BURST;
+	}
+	udp->sendPaceTick += intervals * RDPUDP_SERVER_PACING_INTERVAL_MS;
+}
+
 WINPR_ATTR_NODISCARD
 static BOOL flush_send_queue(rdpUdp* udp)
 {
 	WINPR_ASSERT(udp);
+	server_pacing_refill(udp);
 	while ((udp->state == RDPUDP_STATE_ESTABLISHED) && (udp->inFlight < window_limit(udp)) &&
-	       (Queue_Count(udp->sendQueue) > 0) && span_has_room(udp))
+	       (Queue_Count(udp->sendQueue) > 0) && span_has_room(udp) &&
+	       (!udp->server || (udp->sendPaceTokens > 0)))
 	{
 		rdpudp_chunk* chunk = Queue_Dequeue(udp->sendQueue);
 		if (!chunk)
@@ -1543,6 +1590,8 @@ static BOOL flush_send_queue(rdpUdp* udp)
 		BYTE* data = chunk->data;
 		const size_t length = chunk->length;
 		free(chunk);
+		if (udp->server)
+			udp->sendPaceTokens--;
 		if (!send_chunk_now(udp, data, length))
 			return FALSE;
 	}
@@ -3446,6 +3495,19 @@ UINT32 rdpudp_get_timeout(const rdpUdp* udp)
 			return 0;
 		if (udp->pendingDue - now < timeout)
 			timeout = udp->pendingDue - now;
+	}
+
+	/* A paced server queue must wake without waiting for an ACK or retransmit timer. */
+	if (udp->server && (Queue_Count(udp->sendQueue) > 0) &&
+	    (udp->inFlight < window_limit(udp)) && span_has_room(udp))
+	{
+		if (!udp->sendPaceStarted || (udp->sendPaceTokens > 0))
+			return 0;
+		const UINT64 due = udp->sendPaceTick + RDPUDP_SERVER_PACING_INTERVAL_MS;
+		if (due <= now)
+			return 0;
+		if (due - now < timeout)
+			timeout = due - now;
 	}
 
 	/* an acknowledgement that waits, see ack_when_due */
