@@ -86,7 +86,7 @@ static BOOL json_get_object(wLog* wlog, WINPR_JSON* json, const char* key, WINPR
 }
 
 WINPR_ATTR_NODISCARD
-static BOOL json_get_number(wLog* wlog, WINPR_JSON* json, const char* key, UINT64* result)
+static BOOL json_get_number(wLog* wlog, WINPR_JSON* json, const char* key, INT64* result)
 {
 	BOOL rc = FALSE;
 	WINPR_JSON* prop = nullptr;
@@ -99,7 +99,7 @@ static BOOL json_get_number(wLog* wlog, WINPR_JSON* json, const char* key, UINT6
 		goto fail;
 	}
 
-	*result = WINPR_JSON_GetUIntegerValue(prop);
+	*result = WINPR_JSON_GetIntegerValue(prop);
 
 	rc = TRUE;
 fail:
@@ -380,6 +380,19 @@ fail:
 }
 
 WINPR_ATTR_MALLOC(winpr_zfree, 1)
+static char* aad_create_jws_claims(rdpAad* aad)
+{
+	WINPR_JSON* claims = WINPR_JSON_CreateObject();
+	char* claimstr = nullptr;
+	if (!claims)
+		return nullptr;
+	if (WINPR_JSON_AddStringToObject(claims, "aad_nonce", aad->nonce))
+		claimstr = WINPR_JSON_PrintUnformatted(claims);
+	WINPR_JSON_Delete(claims);
+	return claimstr;
+}
+
+WINPR_ATTR_MALLOC(winpr_zfree, 1)
 static char* aad_create_jws_payload(rdpAad* aad, const char* ts_nonce)
 {
 	const time_t ts = time(nullptr);
@@ -394,6 +407,7 @@ static char* aad_create_jws_payload(rdpAad* aad, const char* ts_nonce)
 	size_t bufferlen = 0;
 	char* buffer = nullptr;
 	char* jws_payload = nullptr;
+	char* claimstr = nullptr;
 	/* Construct the base64url encoded JWS payload */
 	WINPR_JSON* json = WINPR_JSON_CreateObject();
 	if (!json)
@@ -408,11 +422,14 @@ static char* aad_create_jws_payload(rdpAad* aad, const char* ts_nonce)
 	if (!WINPR_JSON_AddStringToObject(json, "nonce", ts_nonce))
 		goto fail;
 
-	WINPR_JSON* cnf = WINPR_JSON_AddObjectToObject(json, "cnf");
-	WINPR_JSON* claims = WINPR_JSON_AddObjectToObject(json, "client_claims");
-	if (!cnf || !claims)
+	claimstr = aad_create_jws_claims(aad);
+	if (!claimstr)
 		goto fail;
-	if (!WINPR_JSON_AddStringToObject(claims, "aad_nonce", aad->nonce))
+	if (!WINPR_JSON_AddStringToObject(json, "client_claims", claimstr))
+		goto fail;
+
+	WINPR_JSON* cnf = WINPR_JSON_AddObjectToObject(json, "cnf");
+	if (!cnf)
 		goto fail;
 
 	WINPR_JSON* jwk = WINPR_JSON_AddObjectToObject(cnf, "jwk");
@@ -420,7 +437,7 @@ static char* aad_create_jws_payload(rdpAad* aad, const char* ts_nonce)
 		goto fail;
 	if (!WINPR_JSON_AddStringToObject(jwk, "kty", "RSA"))
 		goto fail;
-	if (!WINPR_JSON_AddStringToObject(jwk, "e", "e"))
+	if (!WINPR_JSON_AddStringToObject(jwk, "e", e))
 		goto fail;
 	if (!WINPR_JSON_AddStringToObject(jwk, "n", n))
 		goto fail;
@@ -436,6 +453,7 @@ fail:
 	winpr_znfree(buffer, bufferlen);
 	winpr_zfree(e);
 	winpr_zfree(n);
+	winpr_zfree(claimstr);
 	return jws_payload;
 }
 
@@ -656,8 +674,7 @@ WINPR_ATTR_NODISCARD
 static int aad_parse_state_auth(rdpAad* aad, wStream* s)
 {
 	int rc = -1;
-	UINT64 result = 0;
-	DWORD error_code = 0;
+	INT64 result = 0;
 	WINPR_JSON* json = nullptr;
 	const char* jstr = Stream_PointerAs(s, char);
 	const size_t jlength = Stream_GetRemainingLength(s);
@@ -675,8 +692,14 @@ static int aad_parse_state_auth(rdpAad* aad, wStream* s)
 
 	if (!json_get_number(aad->log, json, "authentication_result", &result))
 		goto fail;
-	error_code = (DWORD)result;
 
+	if ((result > INT32_MAX) || (result < INT32_MIN))
+	{
+		WLog_Print(aad->log, WLOG_ERROR, "Authentication result out of range: %" PRId64, result);
+		goto fail;
+	}
+
+	const DWORD error_code = (DWORD)result;
 	if (error_code != S_OK)
 	{
 		WLog_Print(aad->log, WLOG_ERROR, "Authentication result: %s (0x%08" PRIx32 ")",
@@ -800,11 +823,14 @@ static char* json_rsa_param(const char* e, const char* n)
 	if (!json)
 		return nullptr;
 
+	/* RFC 7638 JWK thumbprint: members MUST be in lexicographic order (e, kty, n).
+	 * cJSON and json-c serialize in insertion order, so any other order produces a
+	 * kid the server cannot match to the assertion's jwk and AAD auth is rejected. */
 	if (!WINPR_JSON_AddStringToObject(json, "e", e))
 		goto fail;
-	if (!WINPR_JSON_AddStringToObject(json, "n", n))
-		goto fail;
 	if (!WINPR_JSON_AddStringToObject(json, "kty", "RSA"))
+		goto fail;
+	if (!WINPR_JSON_AddStringToObject(json, "n", n))
 		goto fail;
 	str = WINPR_JSON_PrintUnformatted(json);
 fail:

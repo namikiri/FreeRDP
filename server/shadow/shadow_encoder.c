@@ -616,8 +616,8 @@ int shadow_encoder_reset(rdpShadowEncoder* encoder)
 	if (status < 0)
 		return -1;
 
-	encoder->fps = encoder->server->h264FrameRate;
-	encoder->maxFps = encoder->server->h264FrameRate;
+	encoder->maxFps = MIN(encoder->server->h264FrameRate, encoder->server->maxFrameRate);
+	encoder->fps = MIN(16u, encoder->maxFps);
 	encoder->frameId = 0;
 	encoder->lastAckframeId = 0;
 	encoder->lastAckTick = GetTickCount64();
@@ -759,8 +759,8 @@ rdpShadowEncoder* shadow_encoder_new(rdpShadowClient* client)
 
 	encoder->client = client;
 	encoder->server = server;
-	encoder->fps = encoder->server->h264FrameRate;
-	encoder->maxFps = encoder->server->h264FrameRate;
+	encoder->maxFps = MIN(encoder->server->h264FrameRate, encoder->server->maxFrameRate);
+	encoder->fps = MIN(16u, encoder->maxFps);
 	encoder->h264BaseQP = encoder->server->h264QP;
 	encoder->h264CurrentQP = encoder->h264BaseQP;
 	encoder->lastAckTick = GetTickCount64();

@@ -50,6 +50,7 @@ typedef struct
 	primitives_opencl_context* cl;
 	cl_kernel kernel;
 	cl_mem srcObjs[3];
+	cl_uint nSrcObjs; /* 3 for YUV420/YUV444, 2 for NV12 */
 	cl_mem dstObj;
 	prim_size_t roi;
 	size_t dstStep;
@@ -107,22 +108,38 @@ fail:
 	return nullptr;
 }
 
-static BOOL cl_kernel_set_sources(primitives_cl_kernel* ctx, const BYTE* WINPR_RESTRICT pSrc[3],
-                                  const UINT32 srcStep[3])
+static size_t cl_plane_size(size_t step, size_t width, size_t height)
 {
-	const char* sourceNames[] = { "Y", "U", "V" };
+	if ((width == 0) || (height == 0))
+		return 0;
 
+	return 1ull * step * (height - 1ull) + width;
+}
+
+/* nPlanes source planes become kernel arguments (buffer, stride) pairs 0 .. 2*nPlanes-1; the
+ * kernel reads width[i] bytes of each of the height[i] rows of plane i. */
+static BOOL cl_kernel_set_sources(primitives_cl_kernel* ctx, cl_uint nPlanes,
+                                  const BYTE* WINPR_RESTRICT pSrc[], const UINT32 srcStep[],
+                                  const UINT32 width[], const UINT32 height[],
+                                  const char* const sourceNames[])
+{
 	WINPR_ASSERT(ctx);
 	WINPR_ASSERT(pSrc);
 	WINPR_ASSERT(srcStep);
+	WINPR_ASSERT(width);
+	WINPR_ASSERT(height);
+	WINPR_ASSERT(sourceNames);
+	WINPR_ASSERT(nPlanes <= ARRAYSIZE(ctx->srcObjs));
 
-	for (cl_uint i = 0; i < ARRAYSIZE(ctx->srcObjs); i++)
+	ctx->nSrcObjs = nPlanes;
+	for (cl_uint i = 0; i < nPlanes; i++)
 	{
 		cl_int ret = CL_INVALID_VALUE;
 		const BYTE* csrc = pSrc[i];
 		void* WINPR_RESTRICT src = WINPR_CAST_CONST_PTR_AWAY(csrc, void* WINPR_RESTRICT);
+		const size_t size = cl_plane_size(srcStep[i], width[i], height[i]);
 		ctx->srcObjs[i] = clCreateBuffer(ctx->cl->context, CL_MEM_READ_ONLY | CL_MEM_USE_HOST_PTR,
-		                                 1ull * srcStep[i] * ctx->roi.height, src, &ret);
+		                                 size, src, &ret);
 		if (ret != CL_SUCCESS)
 		{
 			WLog_ERR(TAG, "unable to create %sobj", sourceNames[i]);
@@ -147,29 +164,34 @@ static BOOL cl_kernel_set_sources(primitives_cl_kernel* ctx, const BYTE* WINPR_R
 	return TRUE;
 }
 
-static BOOL cl_kernel_set_destination(primitives_cl_kernel* ctx, UINT32 dstStep)
+static BOOL cl_kernel_set_destination(primitives_cl_kernel* ctx, BYTE* WINPR_RESTRICT pDst,
+                                      UINT32 dstStep)
 {
 
 	WINPR_ASSERT(ctx);
+	WINPR_ASSERT(pDst);
 
 	ctx->dstStep = dstStep;
+	const size_t size = cl_plane_size(dstStep, 4ull * ctx->roi.width, ctx->roi.height);
 	cl_int ret = CL_INVALID_VALUE;
-	ctx->dstObj = clCreateBuffer(ctx->cl->context, CL_MEM_WRITE_ONLY,
-	                             1ull * dstStep * ctx->roi.height, nullptr, &ret);
+	ctx->dstObj = clCreateBuffer(ctx->cl->context, CL_MEM_READ_WRITE | CL_MEM_COPY_HOST_PTR, size,
+	                             pDst, &ret);
 	if (ret != CL_SUCCESS)
 	{
 		WLog_ERR(TAG, "unable to create dest obj");
 		return FALSE;
 	}
 
-	ret = clSetKernelArg(ctx->kernel, 6, sizeof(cl_mem), (const void*)&ctx->dstObj);
+	/* the destination follows the (buffer, stride) pair of every source plane */
+	const cl_uint dstArg = ctx->nSrcObjs * 2;
+	ret = clSetKernelArg(ctx->kernel, dstArg, sizeof(cl_mem), (const void*)&ctx->dstObj);
 	if (ret != CL_SUCCESS)
 	{
 		WLog_ERR(TAG, "unable to set arg destObj");
 		return FALSE;
 	}
 
-	ret = clSetKernelArg(ctx->kernel, 7, sizeof(cl_uint), &dstStep);
+	ret = clSetKernelArg(ctx->kernel, dstArg + 1, sizeof(cl_uint), &dstStep);
 	if (ret != CL_SUCCESS)
 	{
 		WLog_ERR(TAG, "unable to set arg dstStep");
@@ -184,6 +206,9 @@ static BOOL cl_kernel_process(primitives_cl_kernel* ctx, BYTE* pDst)
 	WINPR_ASSERT(ctx);
 	WINPR_ASSERT(pDst);
 
+	if (ctx->roi.width > UINT32_MAX / 4u)
+		return FALSE;
+
 	size_t indexes[2] = WINPR_C_ARRAY_INIT;
 	indexes[0] = ctx->roi.width;
 	indexes[1] = ctx->roi.height;
@@ -196,9 +221,14 @@ static BOOL cl_kernel_process(primitives_cl_kernel* ctx, BYTE* pDst)
 		return FALSE;
 	}
 
-	/* Transfer result to host */
-	ret = clEnqueueReadBuffer(ctx->cl->commandQueue, ctx->dstObj, CL_TRUE, 0,
-	                          ctx->roi.height * ctx->dstStep, pDst, 0, nullptr, nullptr);
+	/* Transfer the region's rows to the host and nothing between them: the device buffer holds
+	 * the bytes between them as they were when it was created, and other threads may have
+	 * written their own regions there since (yuv.c converts tiles side by side at once). */
+	const size_t origin[3] = { 0, 0, 0 };
+	const size_t region[3] = { 4ull * ctx->roi.width, ctx->roi.height, 1 };
+	ret =
+	    clEnqueueReadBufferRect(ctx->cl->commandQueue, ctx->dstObj, CL_TRUE, origin, origin, region,
+	                            ctx->dstStep, 0, ctx->dstStep, 0, pDst, 0, nullptr, nullptr);
 	if (ret != CL_SUCCESS)
 	{
 		WLog_ERR(TAG, "unable to read back buffer");
@@ -208,20 +238,25 @@ static BOOL cl_kernel_process(primitives_cl_kernel* ctx, BYTE* pDst)
 	return TRUE;
 }
 
-static pstatus_t opencl_YUVToRGB(const char* kernelName, const BYTE* WINPR_RESTRICT pSrc[3],
-                                 const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDst, UINT32 dstStep,
-                                 const prim_size_t* WINPR_RESTRICT roi)
+static pstatus_t opencl_run(const char* kernelName, cl_uint nPlanes,
+                            const BYTE* WINPR_RESTRICT pSrc[], const UINT32 srcStep[],
+                            const UINT32 width[], const UINT32 height[],
+                            const char* const sourceNames[], BYTE* WINPR_RESTRICT pDst,
+                            UINT32 dstStep, const prim_size_t* WINPR_RESTRICT roi)
 {
 	pstatus_t res = -1;
+
+	if ((roi->width == 0) || (roi->height == 0))
+		return PRIMITIVES_SUCCESS;
 
 	primitives_cl_kernel* ctx = cl_kernel_new(kernelName, roi);
 	if (!ctx)
 		goto fail;
 
-	if (!cl_kernel_set_sources(ctx, pSrc, srcStep))
+	if (!cl_kernel_set_sources(ctx, nPlanes, pSrc, srcStep, width, height, sourceNames))
 		goto fail;
 
-	if (!cl_kernel_set_destination(ctx, dstStep))
+	if (!cl_kernel_set_destination(ctx, pDst, dstStep))
 		goto fail;
 
 	if (!cl_kernel_process(ctx, pDst))
@@ -232,6 +267,30 @@ static pstatus_t opencl_YUVToRGB(const char* kernelName, const BYTE* WINPR_RESTR
 fail:
 	cl_kernel_free(ctx);
 	return res;
+}
+
+static pstatus_t opencl_YUVToRGB(const char* kernelName, const BYTE* WINPR_RESTRICT pSrc[3],
+                                 const UINT32 srcStep[3], BYTE* WINPR_RESTRICT pDst, UINT32 dstStep,
+                                 const prim_size_t* WINPR_RESTRICT roi, BOOL use420)
+{
+	static const char* const names[] = { "Y", "U", "V" };
+	const UINT32 chromaWidth = use420 ? (roi->width + 1) / 2 : roi->width;
+	const UINT32 chromaHeight = use420 ? (roi->height + 1) / 2 : roi->height;
+	const UINT32 width[] = { roi->width, chromaWidth, chromaWidth };
+	const UINT32 height[] = { roi->height, chromaHeight, chromaHeight };
+	return opencl_run(kernelName, 3, pSrc, srcStep, width, height, names, pDst, dstStep, roi);
+}
+
+static pstatus_t opencl_NV12ToRGB(const char* kernelName, const BYTE* WINPR_RESTRICT pSrc[2],
+                                  const UINT32 srcStep[2], BYTE* WINPR_RESTRICT pDst,
+                                  UINT32 dstStep, const prim_size_t* WINPR_RESTRICT roi)
+{
+	static const char* const names[] = { "Y", "UV" };
+	/* the interleaved plane has a U/V pair per two columns and a row per two rows, each
+	 * rounded up for an odd size */
+	const UINT32 width[] = { roi->width, 2 * ((roi->width + 1) / 2) };
+	const UINT32 height[] = { roi->height, (roi->height + 1) / 2 };
+	return opencl_run(kernelName, 2, pSrc, srcStep, width, height, names, pDst, dstStep, roi);
 }
 
 static primitives_opencl_context openclContext = WINPR_C_ARRAY_INIT;
@@ -401,27 +460,19 @@ static pstatus_t opencl_YUV420ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3]
 
 	switch (DstFormat)
 	{
+		case PIXEL_FORMAT_XBGR32:
 		case PIXEL_FORMAT_ABGR32:
 			kernel_name = "yuv420_to_abgr_1b";
 			break;
-		case PIXEL_FORMAT_XBGR32:
-			kernel_name = "yuv420_to_xbgr_1b";
-			break;
 		case PIXEL_FORMAT_RGBX32:
+		case PIXEL_FORMAT_RGBA32:
 			kernel_name = "yuv420_to_rgba_1b";
 			break;
-		case PIXEL_FORMAT_RGBA32:
-			kernel_name = "yuv420_to_rgbx_1b";
-			break;
+		case PIXEL_FORMAT_BGRX32:
 		case PIXEL_FORMAT_BGRA32:
 			kernel_name = "yuv420_to_bgra_1b";
 			break;
-		case PIXEL_FORMAT_BGRX32:
-			kernel_name = "yuv420_to_bgrx_1b";
-			break;
 		case PIXEL_FORMAT_XRGB32:
-			kernel_name = "yuv420_to_xrgb_1b";
-			break;
 		case PIXEL_FORMAT_ARGB32:
 			kernel_name = "yuv420_to_argb_1b";
 			break;
@@ -434,7 +485,46 @@ static pstatus_t opencl_YUV420ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3]
 		}
 	}
 
-	return opencl_YUVToRGB(kernel_name, pSrc, srcStep, pDst, dstStep, roi);
+	return opencl_YUVToRGB(kernel_name, pSrc, srcStep, pDst, dstStep, roi, TRUE);
+}
+
+/* The kernel per format mirrors opencl_YUV420ToRGB_8u_P3AC4R entry for entry, so
+ * an NV12 frame converts to exactly what its YUV420 twin converts to. */
+static pstatus_t opencl_NV12ToRGB_8u_P2AC4R(const BYTE* WINPR_RESTRICT pSrc[2],
+                                            const UINT32 srcStep[2], BYTE* WINPR_RESTRICT pDst,
+                                            UINT32 dstStep, UINT32 DstFormat,
+                                            const prim_size_t* WINPR_RESTRICT roi)
+{
+	const char* kernel_name = nullptr;
+
+	switch (DstFormat)
+	{
+		case PIXEL_FORMAT_XBGR32:
+		case PIXEL_FORMAT_ABGR32:
+			kernel_name = "nv12_to_abgr_1b";
+			break;
+		case PIXEL_FORMAT_RGBX32:
+		case PIXEL_FORMAT_RGBA32:
+			kernel_name = "nv12_to_rgba_1b";
+			break;
+		case PIXEL_FORMAT_BGRX32:
+		case PIXEL_FORMAT_BGRA32:
+			kernel_name = "nv12_to_bgra_1b";
+			break;
+		case PIXEL_FORMAT_XRGB32:
+		case PIXEL_FORMAT_ARGB32:
+			kernel_name = "nv12_to_argb_1b";
+			break;
+		default:
+		{
+			primitives_t* p = primitives_get_by_type(PRIMITIVES_ONLY_CPU);
+			if (!p)
+				return -1;
+			return p->NV12ToRGB_8u_P2AC4R(pSrc, srcStep, pDst, dstStep, DstFormat, roi);
+		}
+	}
+
+	return opencl_NV12ToRGB(kernel_name, pSrc, srcStep, pDst, dstStep, roi);
 }
 
 static pstatus_t opencl_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3],
@@ -446,27 +536,19 @@ static pstatus_t opencl_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3]
 
 	switch (DstFormat)
 	{
+		case PIXEL_FORMAT_XBGR32:
 		case PIXEL_FORMAT_ABGR32:
 			kernel_name = "yuv444_to_abgr_1b";
 			break;
-		case PIXEL_FORMAT_XBGR32:
-			kernel_name = "yuv444_to_xbgr_1b";
-			break;
 		case PIXEL_FORMAT_RGBX32:
+		case PIXEL_FORMAT_RGBA32:
 			kernel_name = "yuv444_to_rgba_1b";
 			break;
-		case PIXEL_FORMAT_RGBA32:
-			kernel_name = "yuv444_to_rgbx_1b";
-			break;
+		case PIXEL_FORMAT_BGRX32:
 		case PIXEL_FORMAT_BGRA32:
 			kernel_name = "yuv444_to_bgra_1b";
 			break;
-		case PIXEL_FORMAT_BGRX32:
-			kernel_name = "yuv444_to_bgrx_1b";
-			break;
 		case PIXEL_FORMAT_XRGB32:
-			kernel_name = "yuv444_to_xrgb_1b";
-			break;
 		case PIXEL_FORMAT_ARGB32:
 			kernel_name = "yuv444_to_argb_1b";
 			break;
@@ -479,7 +561,7 @@ static pstatus_t opencl_YUV444ToRGB_8u_P3AC4R(const BYTE* WINPR_RESTRICT pSrc[3]
 		}
 	}
 
-	return opencl_YUVToRGB(kernel_name, pSrc, srcStep, pDst, dstStep, roi);
+	return opencl_YUVToRGB(kernel_name, pSrc, srcStep, pDst, dstStep, roi, FALSE);
 }
 
 BOOL primitives_init_opencl(primitives_t* prims)
@@ -494,6 +576,7 @@ BOOL primitives_init_opencl(primitives_t* prims)
 
 	prims->YUV420ToRGB_8u_P3AC4R = opencl_YUV420ToRGB_8u_P3AC4R;
 	prims->YUV444ToRGB_8u_P3AC4R = opencl_YUV444ToRGB_8u_P3AC4R;
+	prims->NV12ToRGB_8u_P2AC4R = opencl_NV12ToRGB_8u_P2AC4R;
 	prims->flags |= PRIM_FLAGS_HAVE_EXTGPU;
 	prims->uninit = primitives_uninit_opencl;
 	return TRUE;
